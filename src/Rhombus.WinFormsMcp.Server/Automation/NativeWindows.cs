@@ -8,6 +8,7 @@ public static class NativeWindows
 {
     private delegate bool EnumCallback(IntPtr hwnd, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern bool EnumDesktopWindows(IntPtr desktop, EnumCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
@@ -71,10 +72,10 @@ public static class NativeWindows
             throw new InvalidOperationException("The control or its containing window is disabled. Inspect and handle the active modal dialog first.");
     }
 
-    public static object Observe(int pid) {
+    public static object Observe(int pid, IntPtr desktop = default) {
         var result = new List<object>();
         var foreground = GetForegroundWindow();
-        EnumWindows((hwnd, _) => {
+        EnumCallback visit = (hwnd, _) => {
             GetWindowThreadProcessId(hwnd, out var actual);
             if (actual != pid || !IsWindowVisible(hwnd)) return true;
             var title = new StringBuilder(256); GetWindowText(hwnd, title, title.Capacity);
@@ -86,7 +87,9 @@ public static class NativeWindows
                 enabled = IsWindowEnabled(hwnd), active = hwnd == foreground, modal,
                 kind = cls.ToString() == "#32770" ? "messagebox" : modal ? "modal" : owner != IntPtr.Zero ? "owned" : "main" });
             return result.Count < 20;
-        }, IntPtr.Zero);
+        };
+        if (desktop != IntPtr.Zero) EnumDesktopWindows(desktop, visit, IntPtr.Zero);
+        else EnumWindows(visit, IntPtr.Zero);
         return new { success = true, windows = result };
     }
 }

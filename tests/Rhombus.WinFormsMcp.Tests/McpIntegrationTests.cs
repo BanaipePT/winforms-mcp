@@ -133,6 +133,12 @@ public class McpIntegrationTests {
             "winforms_set_clipboard",
             "winforms_read_tooltip",
             "winforms_find_elements",
+            "winforms_windows",
+            "winforms_overlaps",
+            "winforms_pointer",
+            "winforms_grid_action",
+            "winforms_get_items",
+            "winforms_query_ui",
             "winforms_headless_open_form",
             "winforms_headless_close_form",
             "winforms_headless_get_controls",
@@ -209,6 +215,27 @@ public class McpIntegrationTests {
         // The actual error detail is in error.data.details
         var details = error.GetProperty("data").GetProperty("details").GetString();
         Assert.That(details, Does.Contain("Unknown tool"));
+    }
+
+    [TestCase("elementId")]
+    [TestCase("elementPath")]
+    [TestCase("")]
+    [Timeout(30000)]
+    public async Task ToolsCall_ScreenshotWithoutResolvableTarget_ReturnsErrorWithoutImage(string selector) {
+        await SendRequest("initialize", new {
+            protocolVersion = "2024-11-05",
+            capabilities = new { },
+            clientInfo = new { name = "test-client", version = "1.0.0" }
+        });
+        await SendNotification("notifications/initialized");
+        var arguments = new Dictionary<string, object>();
+        if (selector.Length > 0) arguments[selector] = "elem_missing";
+        var response = await SendRequest("tools/call", new { name = "winforms_take_screenshot", arguments });
+        var content = response.GetProperty("result").GetProperty("content").EnumerateArray().ToArray();
+        Assert.That(content.Any(block => block.GetProperty("type").GetString() == "image"), Is.False);
+        var text = content.Single(block => block.GetProperty("type").GetString() == "text").GetProperty("text").GetString()!;
+        using var result = JsonDocument.Parse(text);
+        Assert.That(result.RootElement.GetProperty("success").GetBoolean(), Is.False);
     }
 
     [Test]

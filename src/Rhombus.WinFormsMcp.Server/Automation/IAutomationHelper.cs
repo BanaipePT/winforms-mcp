@@ -38,6 +38,7 @@ public interface IAutomationHelper : IDisposable {
     /// </summary>
     AutomationElement? GetMainWindow(int pid);
     AutomationElement GetWindowElement(int pid, IntPtr handle);
+    object ObserveWindows(int pid);
 
     /// <summary>
     /// Find element by AutomationId

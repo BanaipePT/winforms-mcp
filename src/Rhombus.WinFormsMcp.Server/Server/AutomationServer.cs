@@ -84,7 +84,7 @@ class AutomationServer : BackgroundService {
             { "winforms_grid_action", GridAction },
             { "winforms_pointer", Pointer },
             { "winforms_overlaps", Overlaps },
-            { "winforms_windows", args => Task.FromResult(JsonSerializer.SerializeToElement(NativeWindows.Observe(GetIntArg(args, "pid")))) },
+            { "winforms_windows", args => Task.FromResult(JsonSerializer.SerializeToElement(_session.GetAutomation().ObserveWindows(GetIntArg(args, "pid")))) },
 
             // Condition & Toggle Tools
             { "winforms_wait_for_condition", WaitForCondition },
@@ -467,7 +467,8 @@ class AutomationServer : BackgroundService {
                     {
                         pid = new { type = "integer", description = "Process ID — captures the process's main window via PrintWindow (recommended)" },
                         outputPath = new { type = "string", description = "Path to save the screenshot (optional). If omitted, returns base64 only." },
-                        elementPath = new { type = "string", description = "Specific element to screenshot (optional)" }
+                        elementId = new { type = "string", description = "Cached element ID to screenshot (optional)" },
+                        elementPath = new { type = "string", description = "Alias for elementId (optional)" }
                     }
                 }
             },
@@ -1354,14 +1355,17 @@ class AutomationServer : BackgroundService {
     private Task<JsonElement> TakeScreenshot(JsonElement args) {
         try {
             var outputPath = GetStringArg(args, "outputPath");
-            var elementId = GetStringArg(args, "elementId");
+            var elementId = GetStringArg(args, "elementId") ?? GetStringArg(args, "elementPath");
             var pid = GetNullableIntArg(args, "pid");
+
+            if (string.IsNullOrEmpty(elementId) && !pid.HasValue)
+                throw new ArgumentException("pid or elementId is required to capture an application window.");
 
             var automation = _session.GetAutomation();
             AutomationElement? element = null;
 
             if (!string.IsNullOrEmpty(elementId))
-                element = _session.GetElement(elementId!);
+                element = _session.GetElement(elementId!) ?? throw new ArgumentException("Element not found in session.");
 
             // If no outputPath provided, use a temp file
             var useTempFile = string.IsNullOrEmpty(outputPath);

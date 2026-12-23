@@ -665,6 +665,8 @@ public class AutomationHelper : IAutomationHelper {
         return null;
     }
 
+    public object ObserveWindows(int pid) => NativeWindows.Observe(pid, GetDesktopForProcess(pid));
+
     private List<AutomationElement> SearchRoots(AutomationElement? parent) {
         if (parent != null) return [parent];
         if (_activeProcessId.HasValue && IsOnHiddenDesktop(_activeProcessId.Value))
