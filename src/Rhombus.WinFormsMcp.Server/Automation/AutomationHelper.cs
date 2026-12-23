@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,7 @@ using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Conditions;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA2;
+using FlaUI.UIA3;
 
 using Microsoft.Extensions.Logging;
 
@@ -26,9 +28,10 @@ namespace Rhombus.WinFormsMcp.Server.Automation;
 /// for complete UI isolation — no focus stealing, no visible windows.
 /// </summary>
 public class AutomationHelper : IAutomationHelper {
-    private UIA2Automation? _automation;
+    private FlaUI.Core.AutomationBase? _automation;
     private readonly Dictionary<string, Process> _launchedProcesses = [];
     private readonly ConcurrentDictionary<int, StringBuilder> _stderrBuffers = new();
+    private readonly ConcurrentDictionary<int, StringBuilder> _stdoutBuffers = new();
     private readonly object _lock = new();
 
     /// <summary>Desktop handle for the hidden desktop (IntPtr.Zero when not headless).</summary>
@@ -45,13 +48,15 @@ public class AutomationHelper : IAutomationHelper {
     private readonly ConcurrentDictionary<int, IntPtr> _nativeProcessHandles = new();
 
     private readonly ILogger<AutomationHelper>? _logger;
+    private int? _activeProcessId;
 
     public bool Headless { get; }
 
     public AutomationHelper(bool headless = false, ILogger<AutomationHelper>? logger = null) {
         Headless = headless;
         _logger = logger;
-        _automation = new UIA2Automation();
+        _automation = string.Equals(Environment.GetEnvironmentVariable("WINFORMS_UIA_PROVIDER"), "UIA2", StringComparison.OrdinalIgnoreCase)
+            ? new UIA2Automation() : new UIA3Automation();
 
         if (headless) {
             _hiddenDesktop = NativeMethods.CreateHiddenDesktop(HiddenDesktopName);
@@ -68,11 +73,21 @@ public class AutomationHelper : IAutomationHelper {
     /// When headless, uses CreateProcess to launch on the hidden desktop for complete UI isolation.
     /// When not headless, uses standard Process.Start on the user's visible desktop.
     /// </summary>
-    public Process LaunchApp(string path, string? arguments = null, string? workingDirectory = null) {
+    public Process LaunchApp(string path, string? arguments = null, string? workingDirectory = null)
+        => LaunchApp(path, arguments, workingDirectory, false);
+
+    public Process LaunchApp(string path, string? arguments, string? workingDirectory, bool isolatedDesktop) {
         _logger?.LogInformation("Launching process: {Path}", path);
         Process process;
 
-        if (Headless && _hiddenDesktop != IntPtr.Zero) {
+        if (Headless || isolatedDesktop) {
+            lock (_lock) {
+                if (_hiddenDesktop == IntPtr.Zero) {
+                    _hiddenDesktop = NativeMethods.CreateHiddenDesktop(HiddenDesktopName);
+                    if (_hiddenDesktop == IntPtr.Zero)
+                        throw new InvalidOperationException("Could not create an isolated desktop; refusing to launch on the visible desktop.");
+                }
+            }
             // Build command line: quote the path, append arguments
             var commandLine = string.IsNullOrEmpty(arguments)
                 ? $"\"{path}\""
@@ -114,6 +129,7 @@ public class AutomationHelper : IAutomationHelper {
                 WorkingDirectory = workingDirectory ?? string.Empty,
                 UseShellExecute = false,
                 CreateNoWindow = false,
+                RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 WindowStyle = ProcessWindowStyle.Normal
             };
@@ -129,6 +145,15 @@ public class AutomationHelper : IAutomationHelper {
                     stderrBuffer.AppendLine(e.Data);
             };
             process.BeginErrorReadLine();
+
+            // Drain stdout so child process logs never corrupt the MCP JSON stream.
+            var stdoutBuffer = new StringBuilder();
+            _stdoutBuffers[process.Id] = stdoutBuffer;
+            process.OutputDataReceived += (sender, e) => {
+                if (e.Data != null)
+                    stdoutBuffer.AppendLine(e.Data);
+            };
+            process.BeginOutputReadLine();
         }
 
         try {
@@ -141,6 +166,7 @@ public class AutomationHelper : IAutomationHelper {
 
         lock (_lock) {
             _launchedProcesses[process.Id.ToString()] = process;
+            _activeProcessId = process.Id;
         }
 
         return process;
@@ -155,6 +181,7 @@ public class AutomationHelper : IAutomationHelper {
         _processDesktops[pid] = IntPtr.Zero; // attached processes are always on the default desktop
         lock (_lock) {
             _launchedProcesses[pid.ToString()] = process;
+            _activeProcessId = pid;
         }
         return process;
     }
@@ -171,6 +198,7 @@ public class AutomationHelper : IAutomationHelper {
         _processDesktops[process.Id] = IntPtr.Zero;
         lock (_lock) {
             _launchedProcesses[process.Id.ToString()] = process;
+            _activeProcessId = process.Id;
         }
         return process;
     }
@@ -180,6 +208,11 @@ public class AutomationHelper : IAutomationHelper {
     /// For hidden desktop processes, uses EnumDesktopWindows + SetThreadDesktop to find and access the window.
     /// For default desktop processes, uses Process.MainWindowHandle as before.
     /// </summary>
+    public AutomationElement GetWindowElement(int pid, IntPtr handle) {
+        NativeWindows.RequireProcess(handle, pid);
+        return (_automation ?? throw new ObjectDisposedException(nameof(AutomationHelper))).FromHandle(handle);
+    }
+
     public AutomationElement? GetMainWindow(int pid) {
         if (_automation == null)
             throw new ObjectDisposedException(nameof(AutomationHelper));
@@ -188,19 +221,23 @@ public class AutomationHelper : IAutomationHelper {
             var desktop = GetDesktopForProcess(pid);
 
             if (desktop != IntPtr.Zero) {
-                // Hidden desktop: find HWND via EnumDesktopWindows, access via SetThreadDesktop
-                var hwnd = GetOrFindWindowHandle(pid, desktop);
-                if (hwnd == IntPtr.Zero)
-                    return null;
-
-                return NativeMethods.WithDesktop(desktop, () => _automation.FromHandle(hwnd));
+                // Hidden desktop: prefer the best non-splash top-level window when multiple UI threads are present.
+                return NativeMethods.WithDesktop(desktop, () => {
+                    var preferredHwnd = GetOrFindWindowHandle(pid, desktop);
+                    var best = FindBestProcessWindowElementOnCurrentDesktop(pid, preferredHwnd);
+                    if (best != null)
+                        return best;
+                    return preferredHwnd != IntPtr.Zero ? _automation.FromHandle(preferredHwnd) : null;
+                });
             }
 
-            // Default desktop: standard path
+            // Default desktop: prefer non-splash top-level window over Process.MainWindowHandle.
             var process = Process.GetProcessById(pid);
-            if (process.MainWindowHandle == IntPtr.Zero)
-                return null;
-            return _automation.FromHandle(process.MainWindowHandle);
+            var preferredDefaultHwnd = process.MainWindowHandle;
+            var bestDefaultWindow = FindBestProcessWindowElementOnCurrentDesktop(pid, preferredDefaultHwnd);
+            if (bestDefaultWindow != null)
+                return bestDefaultWindow;
+            return preferredDefaultHwnd != IntPtr.Zero ? _automation.FromHandle(preferredDefaultHwnd) : null;
         }
         catch {
             return null;
@@ -219,6 +256,279 @@ public class AutomationHelper : IAutomationHelper {
         if (hwnd != IntPtr.Zero)
             _processWindows[pid] = hwnd;
         return hwnd;
+    }
+
+    /// <summary>
+    /// Find the best top-level process window on the current desktop.
+    /// This avoids picking splash/loading windows when apps use multiple UI threads.
+    /// </summary>
+    private AutomationElement? FindBestProcessWindowElementOnCurrentDesktop(int pid, IntPtr preferredHwnd = default) {
+        if (_automation == null)
+            return null;
+
+        var windows = EnumerateProcessWindowsOnCurrentDesktop(pid);
+        if (windows.Count == 0)
+            return null;
+
+        return windows
+            .OrderByDescending(w => ScoreWindowCandidate(w, preferredHwnd))
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Score a window candidate. Higher score means better primary/main window candidate.
+    /// </summary>
+    private static long ScoreWindowCandidate(AutomationElement window, IntPtr preferredHwnd) {
+        long score = 0;
+
+        try {
+            if (window.ControlType == ControlType.Window)
+                score += 2_000_000;
+        }
+        catch { }
+
+        try {
+            if (!window.IsOffscreen)
+                score += 1_000_000;
+        }
+        catch { }
+
+        string title = string.Empty;
+        try {
+            title = window.Name ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(title))
+                score += 250_000;
+        }
+        catch { }
+
+        if (IsLikelySplashTitle(title))
+            score -= 3_000_000;
+
+        try {
+            var rect = window.BoundingRectangle;
+            var area = Math.Max(0L, (long)rect.Width * (long)rect.Height);
+            score += area;
+        }
+        catch { }
+
+        if (preferredHwnd != IntPtr.Zero) {
+            try {
+                var native = new IntPtr(window.Properties.NativeWindowHandle.ValueOrDefault);
+                if (native == preferredHwnd)
+                    score += 200_000;
+            }
+            catch { }
+        }
+
+        return score;
+    }
+
+    private static bool IsLikelySplashTitle(string? title) {
+        if (string.IsNullOrWhiteSpace(title))
+            return false;
+
+        var normalized = title.Trim().ToLowerInvariant();
+        return normalized.Contains("loadbanner")
+            || normalized.Contains("loading")
+            || normalized.Contains("splash")
+            || normalized.Contains("aguarde")
+            || normalized.Contains("carregar")
+            || normalized.Contains("please wait");
+    }
+
+    private static string NormalizeForMatch(string? text) {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        var decomposed = text.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(decomposed.Length);
+
+        foreach (var ch in decomposed) {
+            var category = CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (category == UnicodeCategory.NonSpacingMark)
+                continue;
+
+            if (char.IsLetterOrDigit(ch))
+                sb.Append(char.ToLowerInvariant(ch));
+        }
+
+        return sb.ToString();
+    }
+
+    private static int ComputeMenuNameMatchScore(string candidateName, string rawTarget, string normalizedTarget) {
+        if (string.IsNullOrWhiteSpace(candidateName))
+            return int.MinValue;
+
+        if (string.Equals(candidateName, rawTarget, StringComparison.OrdinalIgnoreCase))
+            return 4_000;
+
+        var normalizedCandidate = NormalizeForMatch(candidateName);
+        if (string.IsNullOrEmpty(normalizedCandidate))
+            return int.MinValue;
+
+        if (string.Equals(normalizedCandidate, normalizedTarget, StringComparison.Ordinal))
+            return 3_500;
+
+        if (normalizedCandidate.StartsWith(normalizedTarget, StringComparison.Ordinal))
+            return 2_500;
+
+        if (normalizedCandidate.Contains(normalizedTarget, StringComparison.Ordinal))
+            return 2_000;
+
+        return int.MinValue;
+    }
+
+    private static int GetElementProcessId(AutomationElement element) {
+        try {
+            return element.Properties.ProcessId.ValueOrDefault;
+        }
+        catch {
+            return 0;
+        }
+    }
+
+    private static bool IsElementVisible(AutomationElement element) {
+        try {
+            return !element.IsOffscreen;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    private static ControlType? TryGetControlType(AutomationElement element) {
+        try {
+            return element.ControlType;
+        }
+        catch {
+            return null;
+        }
+    }
+
+    private static bool HasControlType(AutomationElement element, ControlType controlType) {
+        var actual = TryGetControlType(element);
+        return actual != null && actual == controlType;
+    }
+
+    private static bool IsModalWindowCandidate(AutomationElement window, IntPtr mainWindowHandle) {
+        var handle = GetNativeWindowHandle(window);
+        if (handle == IntPtr.Zero || handle == mainWindowHandle)
+            return false;
+
+        try {
+            var windowPattern = window.Patterns.Window.PatternOrDefault;
+            if (windowPattern != null && windowPattern.IsModal)
+                return true;
+        }
+        catch { }
+
+        try {
+            var className = window.ClassName ?? string.Empty;
+            if (className.Equals("#32770", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+
+        return false;
+    }
+
+    private List<AutomationElement> EnumerateProcessWindowsOnCurrentDesktop(int pid) {
+        if (_automation == null)
+            return [];
+
+        var desktop = GetDesktopForProcess(pid);
+        if (desktop != IntPtr.Zero) {
+            var result = new List<AutomationElement>();
+            foreach (var handle in NativeMethods.FindWindowsOnDesktop(desktop, pid)) {
+                try {
+                    var window = _automation.FromHandle(handle);
+                    if ((HasControlType(window, ControlType.Window) || NativeWindows.IsDialog(handle)) && IsElementVisible(window)) result.Add(window);
+                }
+                catch { /* A transient popup may close during enumeration. */ }
+            }
+            return result;
+        }
+
+        var condition = new PropertyCondition(_automation.PropertyLibrary.Element.ProcessId, pid);
+        var windows = _automation.GetDesktop().FindAllChildren(condition);
+        return windows
+            .Where(w => HasControlType(w, ControlType.Window) || NativeWindows.IsDialog(GetNativeWindowHandle(w)))
+            .ToList();
+    }
+
+    private (AutomationElement? Modal, List<AutomationElement> Windows, IntPtr MainHandle) GetProcessWindowSnapshot(int pid) {
+        var mainWindow = GetMainWindow(pid);
+        var mainHandle = GetNativeWindowHandle(mainWindow);
+        var windows = EnumerateProcessWindowsOnCurrentDesktop(pid);
+        var modal = windows
+            .Where(w => IsModalWindowCandidate(w, mainHandle))
+            .OrderByDescending(w => ScoreWindowCandidate(w, mainHandle))
+            .FirstOrDefault();
+        return (modal, windows, mainHandle);
+    }
+
+    private static Dictionary<string, object?> BuildWindowInfo(AutomationElement window, IntPtr mainWindowHandle) {
+        var rect = window.BoundingRectangle;
+        var className = string.Empty;
+        var title = string.Empty;
+
+        try { className = window.ClassName ?? string.Empty; }
+        catch { }
+        try { title = window.Name ?? string.Empty; }
+        catch { }
+
+        return new Dictionary<string, object?> {
+            ["title"] = title,
+            ["className"] = className,
+            ["isVisible"] = IsElementVisible(window),
+            ["controlType"] = window.ControlType.ToString(),
+            ["isModal"] = IsModalWindowCandidate(window, mainWindowHandle),
+            ["nativeWindowHandle"] = GetNativeWindowHandle(window).ToInt64(),
+            ["boundingRectangle"] = new Dictionary<string, int> {
+                ["x"] = (int)rect.X,
+                ["y"] = (int)rect.Y,
+                ["width"] = (int)rect.Width,
+                ["height"] = (int)rect.Height
+            }
+        };
+    }
+
+    private static IntPtr GetNativeWindowHandle(AutomationElement? element) {
+        if (element == null)
+            return IntPtr.Zero;
+        try {
+            return new IntPtr(element.Properties.NativeWindowHandle.ValueOrDefault);
+        }
+        catch {
+            return IntPtr.Zero;
+        }
+    }
+
+    private IntPtr ResolvePreferredWindowHandle(int pid) {
+        var desktop = GetDesktopForProcess(pid);
+
+        if (desktop != IntPtr.Zero) {
+            return NativeMethods.WithDesktop(desktop, () => {
+                var cachedOrFound = GetOrFindWindowHandle(pid, desktop);
+                var best = FindBestProcessWindowElementOnCurrentDesktop(pid, cachedOrFound);
+                var bestHandle = GetNativeWindowHandle(best);
+                if (bestHandle != IntPtr.Zero) {
+                    _processWindows[pid] = bestHandle;
+                    return bestHandle;
+                }
+                return cachedOrFound;
+            });
+        }
+
+        var processMain = IntPtr.Zero;
+        try {
+            processMain = Process.GetProcessById(pid).MainWindowHandle;
+        }
+        catch { }
+
+        var bestDefault = FindBestProcessWindowElementOnCurrentDesktop(pid, processMain);
+        var bestDefaultHandle = GetNativeWindowHandle(bestDefault);
+        return bestDefaultHandle != IntPtr.Zero ? bestDefaultHandle : processMain;
     }
 
     /// <summary>
@@ -313,12 +623,12 @@ public class AutomationHelper : IAutomationHelper {
         if (_automation == null)
             throw new ObjectDisposedException(nameof(AutomationHelper));
 
-        var root = parent ?? _automation.GetDesktop();
+        var roots = SearchRoots(parent);
         var stopwatch = Stopwatch.StartNew();
 
         while (stopwatch.ElapsedMilliseconds < timeoutMs) {
             try {
-                var elements = root.FindAllChildren(condition);
+                var elements = roots.SelectMany(root => root.FindAll(TreeScope.Subtree, condition)).ToArray();
                 if (elements.Length > 0)
                     return elements;
             }
@@ -337,14 +647,15 @@ public class AutomationHelper : IAutomationHelper {
         if (_automation == null)
             throw new ObjectDisposedException(nameof(AutomationHelper));
 
-        var root = parent ?? _automation.GetDesktop();
+        var roots = SearchRoots(parent);
         var stopwatch = Stopwatch.StartNew();
 
         while (stopwatch.ElapsedMilliseconds < timeoutMs) {
             try {
-                var element = root.FindFirstChild(condition);
-                if (element != null)
-                    return element;
+                foreach (var root in roots) {
+                    var element = root.FindFirst(TreeScope.Subtree, condition);
+                    if (element != null) return element;
+                }
             }
             catch { }
 
@@ -352,6 +663,13 @@ public class AutomationHelper : IAutomationHelper {
         }
 
         return null;
+    }
+
+    private List<AutomationElement> SearchRoots(AutomationElement? parent) {
+        if (parent != null) return [parent];
+        if (_activeProcessId.HasValue && IsOnHiddenDesktop(_activeProcessId.Value))
+            return EnumerateProcessWindowsOnCurrentDesktop(_activeProcessId.Value);
+        return [_automation!.GetDesktop()];
     }
 
     /// <summary>
@@ -388,6 +706,7 @@ public class AutomationHelper : IAutomationHelper {
     /// Falls back to mouse simulation for double-click or when InvokePattern is unavailable.
     /// </summary>
     public void Click(AutomationElement element, bool doubleClick = false) {
+        NativeWindows.RequireInteraction(element);
         if (doubleClick) {
             // No UIA pattern for double-click; requires mouse simulation (default desktop only)
             ThrowIfHeadless(element, "Double-click", "single click_element (which uses UIA InvokePattern)");
@@ -395,6 +714,9 @@ public class AutomationHelper : IAutomationHelper {
             return;
         }
 
+        // A synchronous InvokePattern can block UIA while a modal is open.
+        // Queue native button clicks so the modal remains inspectable.
+        if (NativePointer.TryClickButton(element)) return;
         // Prefer InvokePattern — it's a direct UIA call, works across desktops
         var invokePattern = element.Patterns.Invoke.PatternOrDefault;
         if (invokePattern != null) {
@@ -430,6 +752,7 @@ public class AutomationHelper : IAutomationHelper {
     /// Falls back to SendKeys when ValuePattern is unavailable (default desktop only).
     /// </summary>
     public void TypeText(AutomationElement element, string text, bool clearFirst = false) {
+        NativeWindows.RequireInteraction(element);
         var valuePattern = element.Patterns.Value.PatternOrDefault;
         if (valuePattern != null && !valuePattern.IsReadOnly) {
             if (clearFirst) {
@@ -457,18 +780,194 @@ public class AutomationHelper : IAutomationHelper {
     /// Falls back to SendKeys when ValuePattern is unavailable (default desktop only).
     /// </summary>
     public void SetValue(AutomationElement element, string value) {
-        var valuePattern = element.Patterns.Value.PatternOrDefault;
-        if (valuePattern != null && !valuePattern.IsReadOnly) {
-            valuePattern.SetValue(value);
+        NativeWindows.RequireInteraction(element);
+        var beforeValues = CollectValueCandidates(element);
+        if (beforeValues.Any(v => ValueMatchesExpected(v, value)))
             return;
-        }
+
+        if (TrySetByValuePattern(element, value) && WaitForValueUpdate(element, beforeValues, value))
+            return;
+
+        if (TrySetByDateTimePickerPattern(element, value) && WaitForValueUpdate(element, beforeValues, value))
+            return;
+
+        if (TrySetEditableDescendantValue(element, value) && WaitForValueUpdate(element, beforeValues, value))
+            return;
+
+        if (TrySetByRangeValuePattern(element, value) && WaitForValueUpdate(element, beforeValues, value))
+            return;
 
         // Fallback: SendKeys (only works on default/active desktop)
-        ThrowIfHeadless(element, "set_value (ValuePattern not available or read-only on this control)");
+        ThrowIfHeadless(element, "set_value (UIA patterns did not update control value)");
         element.Focus();
         System.Windows.Forms.SendKeys.SendWait("^a");
         Thread.Sleep(50);
         System.Windows.Forms.SendKeys.SendWait(value);
+        Thread.Sleep(80);
+        System.Windows.Forms.SendKeys.SendWait("{ENTER}");
+        Thread.Sleep(120);
+
+        if (WaitForValueUpdate(element, beforeValues, value))
+            return;
+
+        var current = string.Join(" | ", CollectValueCandidates(element).Where(v => !string.IsNullOrWhiteSpace(v)));
+        throw new InvalidOperationException(
+            $"set_value did not update control value. Requested '{value}'. Current candidates: '{current}'.");
+    }
+
+    private static bool TrySetByValuePattern(AutomationElement element, string value) {
+        try {
+            var valuePattern = element.Patterns.Value.PatternOrDefault;
+            if (valuePattern == null || valuePattern.IsReadOnly)
+                return false;
+            valuePattern.SetValue(value);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    private static bool TrySetByDateTimePickerPattern(AutomationElement element, string value) {
+        if (!TryParseComparableDate(value, out var parsedDate))
+            return false;
+
+        if (NativeDateTimePicker.TrySet(element, parsedDate, IsTimeOnlyValue(value)))
+            return true;
+
+        try {
+            var datePicker = element.AsDateTimePicker();
+            if (IsTimeOnlyValue(value)) {
+                DateTime? current = datePicker.SelectedDate;
+                parsedDate = current.GetValueOrDefault(DateTime.Today).Date.Add(parsedDate.TimeOfDay);
+            }
+            datePicker.SelectedDate = parsedDate;
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    private static bool TrySetEditableDescendantValue(AutomationElement element, string value) {
+        var descendant = FindEditableDescendant(element);
+        if (descendant == null)
+            return false;
+
+        return TrySetByValuePattern(descendant, value);
+    }
+
+    private static bool TrySetByRangeValuePattern(AutomationElement element, string value) {
+        try {
+            var rangePattern = element.Patterns.RangeValue.PatternOrDefault;
+            if (rangePattern == null || rangePattern.IsReadOnly)
+                return false;
+
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, out var parsedValue)
+                && !double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedValue))
+                return false;
+
+            var min = rangePattern.Minimum.ValueOrDefault;
+            var max = rangePattern.Maximum.ValueOrDefault;
+            var clamped = Math.Min(Math.Max(parsedValue, min), max);
+            rangePattern.SetValue(clamped);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    private static AutomationElement? FindEditableDescendant(AutomationElement element) {
+        try {
+            return element
+                .FindAllDescendants()
+                .FirstOrDefault(c => c.ControlType == ControlType.Edit);
+        }
+        catch {
+            return null;
+        }
+    }
+
+    private static List<string> CollectValueCandidates(AutomationElement element) {
+        var values = new List<string>();
+        AppendCandidate(values, TryGetValuePatternValue(element));
+        AppendCandidate(values, element.Name);
+
+        var descendant = FindEditableDescendant(element);
+        if (descendant != null) {
+            AppendCandidate(values, TryGetValuePatternValue(descendant));
+            AppendCandidate(values, descendant.Name);
+        }
+
+        return values;
+    }
+
+    private static string? TryGetValuePatternValue(AutomationElement element) {
+        try {
+            return element.Patterns.Value.PatternOrDefault?.Value;
+        }
+        catch {
+            return null;
+        }
+    }
+
+    private static void AppendCandidate(List<string> target, string? candidate) {
+        if (string.IsNullOrWhiteSpace(candidate))
+            return;
+        target.Add(candidate.Trim());
+    }
+
+    private static bool WaitForValueUpdate(AutomationElement element, IReadOnlyCollection<string> previousValues, string expectedValue) {
+        var sw = Stopwatch.StartNew();
+        const int timeoutMs = 900;
+
+        while (sw.ElapsedMilliseconds < timeoutMs) {
+            var currentValues = CollectValueCandidates(element);
+            if (currentValues.Any(v => ValueMatchesExpected(v, expectedValue)))
+                return true;
+
+            var changed = currentValues.Any(v => !previousValues.Contains(v, StringComparer.OrdinalIgnoreCase));
+            if (changed && string.IsNullOrWhiteSpace(expectedValue))
+                return true;
+
+            Thread.Sleep(75);
+        }
+
+        return CollectValueCandidates(element).Any(v => ValueMatchesExpected(v, expectedValue));
+    }
+
+    private static bool ValueMatchesExpected(string actualValue, string expectedValue) {
+        if (string.Equals(actualValue.Trim(), expectedValue.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (TryParseComparableDate(actualValue, out var actualDate)
+            && TryParseComparableDate(expectedValue, out var expectedDate)
+            && actualDate.Date == expectedDate.Date && !expectedValue.Contains(':'))
+            return true;
+
+        if (expectedValue.Contains(':')
+            && TryParseComparableDate(actualValue, out actualDate)
+            && TryParseComparableDate(expectedValue, out expectedDate))
+            return actualDate.TimeOfDay == expectedDate.TimeOfDay
+                && (IsTimeOnlyValue(expectedValue) || actualDate.Date == expectedDate.Date);
+
+        if (double.TryParse(actualValue, NumberStyles.Float, CultureInfo.CurrentCulture, out var actualNumber)
+            && double.TryParse(expectedValue, NumberStyles.Float, CultureInfo.CurrentCulture, out var expectedNumber)
+            && Math.Abs(actualNumber - expectedNumber) < 0.0001)
+            return true;
+
+        return false;
+    }
+
+    private static bool IsTimeOnlyValue(string value) => System.Text.RegularExpressions.Regex.IsMatch(
+        value, @"^\s*\d{1,2}:\d{2}(:\d{2})?(\s*[aApP][mM])?\s*$");
+
+    private static bool TryParseComparableDate(string value, out DateTime date) {
+        var styles = DateTimeStyles.AllowWhiteSpaces;
+        return DateTime.TryParse(value, CultureInfo.CurrentCulture, styles, out date)
+            || DateTime.TryParse(value, CultureInfo.GetCultureInfo("pt-PT"), styles, out date)
+            || DateTime.TryParse(value, CultureInfo.InvariantCulture, styles, out date);
     }
 
     /// <summary>
@@ -484,7 +983,7 @@ public class AutomationHelper : IAutomationHelper {
             "classname" => element.ClassName,
             "controltype" => element.ControlType.ToString(),
             "isoffscreen" => element.IsOffscreen,
-            "isenabled" => element.IsEnabled,
+            "isenabled" => NativeWindows.IsInteractionEnabled(element),
 
             // ValuePattern: value / text
             "value" or "text" => GetValuePatternValue(element),
@@ -636,9 +1135,18 @@ public class AutomationHelper : IAutomationHelper {
             Bitmap? bitmap = null;
 
             // Try PrintWindow path for any process we know about
-            if (pid != null) {
+            if (element != null && element.Properties.NativeWindowHandle.Value != 0) {
+                bitmap = NativeMethods.CaptureWindow((IntPtr)element.Properties.NativeWindowHandle.Value);
+                if (bitmap == null) throw new InvalidOperationException("The selected native window could not be rendered.");
+            }
+            else if (pid != null) {
                 bitmap = CaptureProcessWindow(pid.Value);
             }
+
+            var hiddenTarget = pid.HasValue && IsOnHiddenDesktop(pid.Value)
+                || element != null && IsOnHiddenDesktop(element);
+            if (bitmap == null && hiddenTarget)
+                throw new InvalidOperationException("The isolated target could not be rendered; visible desktop capture is disabled for this request.");
 
             // Try FlaUI Capture for elements on the default desktop
             if (bitmap == null && element != null) {
@@ -654,6 +1162,8 @@ public class AutomationHelper : IAutomationHelper {
             }
 
             // Last resort: capture the whole default desktop
+            if (bitmap == null && (pid.HasValue || element != null))
+                throw new InvalidOperationException("The selected target could not be captured.");
             if (bitmap == null && _automation != null) {
                 var desktopElement = _automation.GetDesktop();
                 bitmap = desktopElement.Capture();
@@ -674,21 +1184,7 @@ public class AutomationHelper : IAutomationHelper {
     /// Works for both hidden desktop and default desktop processes.
     /// </summary>
     private Bitmap? CaptureProcessWindow(int pid) {
-        var desktop = GetDesktopForProcess(pid);
-
-        IntPtr hwnd;
-        if (desktop != IntPtr.Zero) {
-            hwnd = GetOrFindWindowHandle(pid, desktop);
-        }
-        else {
-            try {
-                hwnd = Process.GetProcessById(pid).MainWindowHandle;
-            }
-            catch {
-                return null;
-            }
-        }
-
+        var hwnd = ResolvePreferredWindowHandle(pid);
         return NativeMethods.CaptureWindow(hwnd);
     }
 
@@ -734,7 +1230,8 @@ public class AutomationHelper : IAutomationHelper {
     /// Use type_text/set_value (which use UIA ValuePattern) for text input on headless processes.
     /// </summary>
     public void SendKeys(string keys, int? targetPid = null) {
-        if (targetPid != null && IsOnHiddenDesktop(targetPid.Value))
+        var resolvedPid = targetPid ?? _activeProcessId;
+        if (resolvedPid.HasValue && IsOnHiddenDesktop(resolvedPid.Value) || !resolvedPid.HasValue && Headless)
             throw new InvalidOperationException(
                 "send_keys requires input simulation and is not available for headless processes " +
                 "(the target process is running on the hidden desktop). " +
@@ -763,7 +1260,10 @@ public class AutomationHelper : IAutomationHelper {
                 catch { }
                 finally {
                     _launchedProcesses.Remove(pid.ToString());
+                    if (_activeProcessId == pid)
+                        _activeProcessId = null;
                     _stderrBuffers.TryRemove(pid, out _);
+                    _stdoutBuffers.TryRemove(pid, out _);
                     _processDesktops.TryRemove(pid, out _);
                     _processWindows.TryRemove(pid, out _);
                     if (_nativeProcessHandles.TryRemove(pid, out var nativeHandle))
@@ -828,7 +1328,7 @@ public class AutomationHelper : IAutomationHelper {
                 ["name"] = TryGetElementProperty(() => child.Name),
                 ["controlType"] = TryGetElementProperty(() => child.ControlType.ToString()),
                 ["automationId"] = TryGetElementProperty(() => child.AutomationId),
-                ["isEnabled"] = TryGetElementProperty(() => (object)child.IsEnabled),
+                ["isEnabled"] = TryGetElementProperty(() => (object)NativeWindows.IsInteractionEnabled(child)),
                 ["isOffscreen"] = TryGetElementProperty(() => (object)child.IsOffscreen),
             };
 
@@ -879,6 +1379,10 @@ public class AutomationHelper : IAutomationHelper {
             result["exitCode"] = null;
             result["responding"] = false;
             result["mainWindowTitle"] = "";
+            result["windowCount"] = 0;
+            result["hasModalDialog"] = false;
+            result["modalDialogTitle"] = "";
+            result["modalDialog"] = null;
             result["stderr"] = GetStderr(pid);
             return result;
         }
@@ -909,6 +1413,10 @@ public class AutomationHelper : IAutomationHelper {
             }
             result["responding"] = false;
             result["mainWindowTitle"] = "";
+            result["windowCount"] = 0;
+            result["hasModalDialog"] = false;
+            result["modalDialogTitle"] = "";
+            result["modalDialog"] = null;
         }
         else {
             result["exitCode"] = null;
@@ -919,17 +1427,35 @@ public class AutomationHelper : IAutomationHelper {
             {
                 result["responding"] = false;
             }
-            try {
-                result["mainWindowTitle"] = process.MainWindowTitle ?? "";
-            }
-            catch // COVERAGE_EXCEPTION: MainWindowTitle can throw for some processes
-            {
-                result["mainWindowTitle"] = "";
-            }
+
+            var nativeWindows = ListWindows(pid);
+            var nativeModal = nativeWindows.FirstOrDefault(window => window.GetValueOrDefault("isModal") is true);
+            result["mainWindowTitle"] = ResolveMainWindowTitle(pid, process);
+            result["windowCount"] = nativeWindows.Count;
+            result["hasModalDialog"] = nativeModal != null;
+            result["modalDialogTitle"] = nativeModal?.GetValueOrDefault("title") ?? string.Empty;
+            result["modalDialog"] = nativeModal;
         }
 
         result["stderr"] = GetStderr(pid);
         return result;
+    }
+
+    private string ResolveMainWindowTitle(int pid, Process? process) {
+        try {
+            var mainWindow = GetMainWindow(pid);
+            var resolvedTitle = mainWindow?.Name;
+            if (!string.IsNullOrWhiteSpace(resolvedTitle))
+                return resolvedTitle;
+        }
+        catch { }
+
+        try {
+            return process?.MainWindowTitle ?? "";
+        }
+        catch {
+            return "";
+        }
     }
 
     /// <summary>
@@ -944,9 +1470,20 @@ public class AutomationHelper : IAutomationHelper {
     /// Handles the expand-find-select pattern automatically.
     /// </summary>
     public string SelectItem(AutomationElement element, string? value = null, int? index = null) {
+        NativeWindows.RequireInteraction(element);
         if (value == null && index == null)
             throw new ArgumentException("Either value or index must be provided");
 
+        if (element.ControlType == ControlType.List) {
+            var listHandle = (IntPtr)element.Properties.NativeWindowHandle.Value;
+            if (NativeListItems.Supports(listHandle))
+                return NativeListItems.Select(listHandle, value, index);
+        }
+        if (element.ControlType == ControlType.ComboBox) {
+            var handle = (IntPtr)element.Properties.NativeWindowHandle.Value;
+            if (NativeComboItems.Supports(handle))
+                return NativeComboItems.Select(handle, value, index);
+        }
         // COVERAGE_EXCEPTION: FlaUI pattern interactions require real UI controls
         try {
             // Try to expand the control first (for combo boxes)
@@ -997,6 +1534,7 @@ public class AutomationHelper : IAutomationHelper {
                     scrollPattern.ScrollIntoView();
                     Thread.Sleep(100);
                 }
+                ThrowIfHeadless(targetItem, "Select item without SelectionItemPattern", "a native combo/list selection or a control with SelectionItemPattern");
                 targetItem.Click();
             }
 
@@ -1018,72 +1556,199 @@ public class AutomationHelper : IAutomationHelper {
     /// <summary>
     /// Navigate and click a menu item in a menu bar or context menu.
     /// </summary>
-    public void ClickMenuItem(string[] menuPath, int? pid = null) {
+    public Dictionary<string, object?> ClickMenuItem(string[] menuPath, int? pid = null) {
+        var target = pid ?? _activeProcessId;
+        return target.HasValue
+            ? OnProcessDesktop(target.Value, () => ClickMenuItemCore(menuPath, target))
+            : ClickMenuItemCore(menuPath, target);
+    }
+
+    private Dictionary<string, object?> ClickMenuItemCore(string[] menuPath, int? pid) {
         if (menuPath == null || menuPath.Length == 0)
             throw new ArgumentException("menuPath must contain at least one menu item name");
 
         if (_automation == null)
             throw new ObjectDisposedException(nameof(AutomationHelper));
 
-        // COVERAGE_EXCEPTION: FlaUI menu interactions require real UI with menu controls
-        AutomationElement? searchRoot;
-        if (pid != null) {
-            searchRoot = GetMainWindow(pid.Value);
-            if (searchRoot == null)
-                throw new InvalidOperationException($"Could not find main window for process {pid.Value}");
-        }
-        else {
-            searchRoot = _automation.GetDesktop();
-        }
+        var resolvedPid = pid ?? _activeProcessId;
+        var beforeWindows = resolvedPid != null ? ListWindows(resolvedPid.Value) : null;
 
-        AutomationElement? currentParent = searchRoot;
+        // Always search menus from desktop scope and filter by pid when available.
+        // This avoids getting stuck on a child window/form that has no menu bar.
+        var hidden = resolvedPid.HasValue && IsOnHiddenDesktop(resolvedPid.Value);
+        var searchRoot = hidden ? GetMainWindow(resolvedPid!.Value)
+            ?? throw new InvalidOperationException("The isolated process has no main window.") : _automation.GetDesktop();
+
+        var matchedPath = new List<string>(menuPath.Length);
+        var currentParent = searchRoot;
 
         for (int i = 0; i < menuPath.Length; i++) {
-            var menuItemName = menuPath[i];
-            AutomationElement? menuItem = null;
-
-            // Search for menu item by name
-            var condition = new PropertyCondition(_automation.PropertyLibrary.Element.Name, menuItemName);
-            var stopwatch = Stopwatch.StartNew();
-            var timeoutMs = 5000;
-
-            while (stopwatch.ElapsedMilliseconds < timeoutMs) {
-                try {
-                    menuItem = currentParent!.FindFirstDescendant(condition);
-                    if (menuItem != null)
-                        break;
-                }
-                catch { }
-
-                Thread.Sleep(100);
+            var menuItem = FindMenuItemWithTolerance(currentParent, menuPath[i], i == 0, resolvedPid);
+            if (menuItem == null) {
+                var available = i == 0
+                    ? string.Join(", ", GetTopLevelMenuItemNames(currentParent, resolvedPid))
+                    : "(submenu not found)";
+                throw new InvalidOperationException(
+                    $"Menu item '{menuPath[i]}' not found at level {i} of path [{string.Join(" > ", menuPath)}]. Available at this level: {available}");
             }
 
-            if (menuItem == null)
-                throw new InvalidOperationException($"Menu item '{menuItemName}' not found at level {i} of path [{string.Join(" > ", menuPath)}]");
+            matchedPath.Add(menuItem.Name ?? menuPath[i]);
 
             if (i < menuPath.Length - 1) {
-                // Not the final item - expand/click to show submenu
                 var expandPattern = menuItem.Patterns.ExpandCollapse.PatternOrDefault;
-                if (expandPattern != null) {
+                if (expandPattern != null)
                     expandPattern.Expand();
-                }
                 else {
+                    ThrowIfHeadless(menuItem, "Expand menu without ExpandCollapsePattern");
                     menuItem.Click();
                 }
-                Thread.Sleep(200); // Wait for submenu to appear
-                currentParent = menuItem;
+
+                Thread.Sleep(220);
+                currentParent = hidden ? menuItem : _automation.GetDesktop();
             }
             else {
-                // Final item - invoke or click it
                 var invokePattern = menuItem.Patterns.Invoke.PatternOrDefault;
-                if (invokePattern != null) {
+                if (invokePattern != null)
                     invokePattern.Invoke();
-                }
                 else {
+                    ThrowIfHeadless(menuItem, "Invoke menu without InvokePattern");
                     menuItem.Click();
                 }
             }
         }
+
+        Thread.Sleep(250);
+
+        var result = new Dictionary<string, object?> {
+            ["resolvedPid"] = resolvedPid,
+            ["matchedPath"] = matchedPath,
+            ["clickedPath"] = string.Join(" > ", matchedPath)
+        };
+
+        if (resolvedPid != null) {
+            var afterWindows = ListWindows(resolvedPid.Value);
+            var openedWindows = ComputeOpenedWindows(beforeWindows ?? [], afterWindows);
+            var (modalWindow, _, mainHandle) = GetProcessWindowSnapshot(resolvedPid.Value);
+
+            result["openedWindows"] = openedWindows;
+            result["hasModalDialog"] = modalWindow != null;
+            result["modalDialog"] = modalWindow != null ? BuildWindowInfo(modalWindow, mainHandle) : null;
+        }
+
+        return result;
+    }
+
+    private static List<Dictionary<string, object?>> ComputeOpenedWindows(
+        List<Dictionary<string, object?>> before,
+        List<Dictionary<string, object?>> after) {
+
+        var beforeKeys = new HashSet<string>(before.Select(BuildWindowIdentityKey), StringComparer.OrdinalIgnoreCase);
+        return after
+            .Where(w => !beforeKeys.Contains(BuildWindowIdentityKey(w)))
+            .ToList();
+    }
+
+    private static string BuildWindowIdentityKey(Dictionary<string, object?> window) {
+        static string ReadValue(Dictionary<string, object?> source, string key) =>
+            source.TryGetValue(key, out var value) ? value?.ToString() ?? string.Empty : string.Empty;
+
+        return string.Join("|", ReadValue(window, "title"), ReadValue(window, "className"), ReadValue(window, "nativeWindowHandle"));
+    }
+
+    private List<string> GetTopLevelMenuItemNames(AutomationElement root, int? targetPid) {
+        var names = new List<string>();
+        var candidates = GetMenuCandidates(root, topLevelOnly: true, targetPid: targetPid);
+        foreach (var candidate in candidates) {
+            try {
+                var name = candidate.Name;
+                if (!string.IsNullOrWhiteSpace(name))
+                    names.Add(name);
+            }
+            catch { }
+        }
+
+        return names.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private AutomationElement? FindMenuItemWithTolerance(
+        AutomationElement searchRoot,
+        string requestedName,
+        bool topLevelOnly,
+        int? targetPid) {
+
+        var normalizedTarget = NormalizeForMatch(requestedName);
+        if (string.IsNullOrEmpty(normalizedTarget))
+            return null;
+
+        var deadline = Stopwatch.StartNew();
+        const int timeoutMs = 5000;
+
+        while (deadline.ElapsedMilliseconds < timeoutMs) {
+            var candidates = GetMenuCandidates(searchRoot, topLevelOnly, targetPid);
+            AutomationElement? best = null;
+            var bestScore = int.MinValue;
+
+            foreach (var candidate in candidates) {
+                string candidateName;
+                try { candidateName = candidate.Name ?? string.Empty; }
+                catch { continue; }
+
+                var score = ComputeMenuNameMatchScore(candidateName, requestedName, normalizedTarget);
+                if (score == int.MinValue)
+                    continue;
+
+                if (IsElementVisible(candidate))
+                    score += 400;
+
+                if (targetPid != null && GetElementProcessId(candidate) == targetPid.Value)
+                    score += 150;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+
+            if (best != null)
+                return best;
+
+            Thread.Sleep(120);
+        }
+
+        return null;
+    }
+
+    private List<AutomationElement> GetMenuCandidates(AutomationElement root, bool topLevelOnly, int? targetPid) {
+        var candidates = new List<AutomationElement>();
+        var rootType = TryGetControlType(root);
+
+        if (topLevelOnly && rootType == ControlType.Window) {
+            var menuBars = root.FindAllChildren()
+                .Where(c => HasControlType(c, ControlType.MenuBar))
+                .OrderBy(c => {
+                    try { return c.BoundingRectangle.Y; }
+                    catch { return int.MaxValue; }
+                });
+
+            foreach (var menuBar in menuBars) {
+                var items = menuBar.FindAllChildren().Where(c => HasControlType(c, ControlType.MenuItem));
+                candidates.AddRange(items);
+            }
+        }
+        else if (rootType == ControlType.MenuItem && !topLevelOnly) {
+            candidates.AddRange(root.FindAllDescendants().Where(c => HasControlType(c, ControlType.MenuItem)));
+        }
+        else if (rootType == ControlType.MenuBar || rootType == ControlType.Menu || rootType == ControlType.MenuItem) {
+            candidates.AddRange(root.FindAllChildren().Where(c => HasControlType(c, ControlType.MenuItem)));
+        }
+        else {
+            candidates.AddRange(root.FindAllDescendants().Where(c => HasControlType(c, ControlType.MenuItem)));
+        }
+
+        if (targetPid != null)
+            candidates = candidates.Where(c => GetElementProcessId(c) == targetPid.Value).ToList();
+
+        return candidates;
     }
 
     private static Process? TryGetProcessById(int pid) {
@@ -1115,7 +1780,9 @@ public class AutomationHelper : IAutomationHelper {
             }
 
             _launchedProcesses.Clear();
+            _activeProcessId = null;
             _stderrBuffers.Clear();
+            _stdoutBuffers.Clear();
             _processDesktops.Clear();
             _processWindows.Clear();
             foreach (var handle in _nativeProcessHandles.Values)
@@ -1165,6 +1832,7 @@ public class AutomationHelper : IAutomationHelper {
 
     // COVERAGE_EXCEPTION: Pattern-based methods require live UIA elements which cannot be created in unit tests
     public (string previousState, string currentState) Toggle(AutomationElement element, string? desiredState = null) {
+        NativeWindows.RequireInteraction(element);
         var togglePattern = element.Patterns.Toggle.PatternOrDefault
             ?? throw new InvalidOperationException("Element does not support TogglePattern (not a checkbox, radio button, or toggle button)");
 
@@ -1236,6 +1904,19 @@ public class AutomationHelper : IAutomationHelper {
 
     // COVERAGE_EXCEPTION: Pattern-based methods require live UIA elements which cannot be created in unit tests
     public Dictionary<string, object?> GetTableData(AutomationElement element, int startRow = 0, int rowCount = 50, int[]? columns = null) {
+        var pattern = element.Patterns.Grid.PatternOrDefault;
+        if (pattern != null) {
+            var headers = new List<string>();
+            try {
+                var header = element.AsDataGridView().Header;
+                if (header != null) headers.AddRange(header.Columns.Select(c => c.Name));
+            } catch { /* A generic UIA grid may not expose a WinForms header. */ }
+            return GridPage.Read(pattern.RowCount.Value, pattern.ColumnCount.Value, startRow, rowCount, columns, headers,
+                (r, c) => {
+                    var cell = pattern.GetItem(r, c);
+                    return cell.Patterns.Value.PatternOrDefault?.Value.Value ?? cell.Name;
+                });
+        }
         // Try DataGridView first (WinForms-specific), then fall back to Grid (generic UIA)
         try {
             var dgv = element.AsDataGridView();
@@ -1338,6 +2019,18 @@ public class AutomationHelper : IAutomationHelper {
 
     // COVERAGE_EXCEPTION: Pattern-based methods require live UIA elements which cannot be created in unit tests
     public (string? previousValue, string? newValue) SetTableCell(AutomationElement element, int row, int column, string value) {
+        var gridPattern = element.Patterns.Grid.PatternOrDefault;
+        if (gridPattern != null) {
+            if (row < 0 || row >= gridPattern.RowCount.Value || column < 0 || column >= gridPattern.ColumnCount.Value)
+                throw new ArgumentOutOfRangeException(nameof(row), "Cell outside the grid.");
+            var target = gridPattern.GetItem(row, column);
+            var editable = target.Patterns.Value.PatternOrDefault;
+            if (editable == null || editable.IsReadOnly)
+                throw new InvalidOperationException("The selected cell does not expose an editable ValuePattern.");
+            var before = editable.Value.Value;
+            editable.SetValue(value);
+            return (before, editable.Value.Value);
+        }
         // Try DataGridView first, then Grid
         try {
             var dgv = element.AsDataGridView();
@@ -1449,63 +2142,31 @@ public class AutomationHelper : IAutomationHelper {
             throw new ObjectDisposedException(nameof(AutomationHelper));
 
         var desktop = GetDesktopForProcess(pid);
-        var results = new List<Dictionary<string, object?>>();
+        if (desktop != IntPtr.Zero)
+            return NativeWindows.ListOnDesktop(pid, desktop, GetOrFindWindowHandle(pid, desktop));
 
-        if (desktop != IntPtr.Zero) {
-            // Hidden desktop: enumerate via EnumDesktopWindows
-            NativeMethods.WithDesktop(desktop, () => {
-                var desktopElement = _automation.GetDesktop();
-                var condition = new PropertyCondition(
-                    _automation.PropertyLibrary.Element.ProcessId, pid);
-                var windows = desktopElement.FindAllChildren(condition);
+        return OnProcessDesktop(pid, () => {
+            var mainHandle = GetNativeWindowHandle(GetMainWindow(pid));
+            var scored = EnumerateProcessWindowsOnCurrentDesktop(pid)
+                .Select(win => (Score: ScoreWindowCandidate(win, mainHandle), Window: win))
+                .OrderByDescending(x => x.Score)
+                .ToList();
 
-                foreach (var win in windows) {
-                    var rect = win.BoundingRectangle;
-                    results.Add(new Dictionary<string, object?> {
-                        ["title"] = win.Name,
-                        ["className"] = win.ClassName,
-                        ["isVisible"] = !win.IsOffscreen,
-                        ["controlType"] = win.ControlType.ToString(),
-                        ["boundingRectangle"] = new Dictionary<string, int> {
-                            ["x"] = (int)rect.X,
-                            ["y"] = (int)rect.Y,
-                            ["width"] = (int)rect.Width,
-                            ["height"] = (int)rect.Height
-                        }
-                    });
-                }
-                return 0;
-            });
-        }
-        else {
-            // Default desktop: use standard UIA tree
-            var desktopElement = _automation.GetDesktop();
-            var condition = new PropertyCondition(
-                _automation.PropertyLibrary.Element.ProcessId, pid);
-            var windows = desktopElement.FindAllChildren(condition);
-
-            foreach (var win in windows) {
-                var rect = win.BoundingRectangle;
-                results.Add(new Dictionary<string, object?> {
-                    ["title"] = win.Name,
-                    ["className"] = win.ClassName,
-                    ["isVisible"] = !win.IsOffscreen,
-                    ["controlType"] = win.ControlType.ToString(),
-                    ["boundingRectangle"] = new Dictionary<string, int> {
-                        ["x"] = (int)rect.X,
-                        ["y"] = (int)rect.Y,
-                        ["width"] = (int)rect.Width,
-                        ["height"] = (int)rect.Height
-                    }
-                });
+            var output = new List<Dictionary<string, object?>>(scored.Count);
+            for (var i = 0; i < scored.Count; i++) {
+                var info = BuildWindowInfo(scored[i].Window, mainHandle);
+                info["score"] = scored[i].Score;
+                info["windowIndex"] = i;
+                output.Add(info);
             }
-        }
 
-        return results;
+            return output;
+        });
     }
 
     // COVERAGE_EXCEPTION: Pattern-based methods require live UIA elements
     public string RaiseEvent(AutomationElement element, string eventName) {
+        NativeWindows.RequireInteraction(element);
         switch (eventName.ToLower()) {
             case "invoke":
                 var invokePattern = element.Patterns.Invoke.PatternOrDefault

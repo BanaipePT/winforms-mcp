@@ -133,6 +133,15 @@ public class McpIntegrationTests {
             "winforms_set_clipboard",
             "winforms_read_tooltip",
             "winforms_find_elements",
+            "winforms_headless_open_form",
+            "winforms_headless_close_form",
+            "winforms_headless_get_controls",
+            "winforms_headless_get_grid_data",
+            "winforms_headless_set_grid_cell",
+            "winforms_headless_invoke_method",
+            "winforms_headless_get_control_value",
+            "winforms_headless_set_control_value",
+            "winforms_headless_get_events",
         };
 
         var expectedSet = new HashSet<string>(expectedTools);

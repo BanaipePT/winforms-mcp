@@ -15,6 +15,7 @@ using Microsoft.Extensions.Options;
 
 using Rhombus.WinFormsMcp.Rendering;
 using Rhombus.WinFormsMcp.Server.Automation;
+using Rhombus.WinFormsMcp.Server.Headless;
 
 namespace Rhombus.WinFormsMcp.Server;
 
@@ -37,6 +38,7 @@ class Program {
                     var opts = sp.GetRequiredService<IOptions<McpServerOptions>>();
                     return new AutomationHelper(opts.Value.Headless, sp.GetRequiredService<ILogger<AutomationHelper>>());
                 });
+                services.AddSingleton<IHeadlessWinFormsHost, HeadlessWinFormsHost>();
                 services.AddSingleton<ISessionManager, SessionManager>();
                 services.AddSingleton<RendererProcessPool>();
 

@@ -13,6 +13,7 @@ using Microsoft.Extensions.Logging;
 
 using Rhombus.WinFormsMcp.Rendering;
 using Rhombus.WinFormsMcp.Server.Automation;
+using Rhombus.WinFormsMcp.Server.Headless;
 
 namespace Rhombus.WinFormsMcp.Server;
 
@@ -23,13 +24,15 @@ namespace Rhombus.WinFormsMcp.Server;
 class AutomationServer : BackgroundService {
     private readonly Dictionary<string, Func<JsonElement, Task<JsonElement>>> _tools;
     private readonly ISessionManager _session;
+    private readonly IHeadlessWinFormsHost _headless;
     private readonly RendererProcessPool _rendererPool;
     private readonly ITelemetry _telemetry;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<AutomationServer> _logger;
 
-    public AutomationServer(ISessionManager session, RendererProcessPool rendererPool, ITelemetry telemetry, IHostApplicationLifetime lifetime, ILogger<AutomationServer> logger) {
+    public AutomationServer(ISessionManager session, IHeadlessWinFormsHost headless, RendererProcessPool rendererPool, ITelemetry telemetry, IHostApplicationLifetime lifetime, ILogger<AutomationServer> logger) {
         _session = session;
+        _headless = headless;
         _rendererPool = rendererPool;
         _telemetry = telemetry;
         _lifetime = lifetime;
@@ -63,8 +66,25 @@ class AutomationServer : BackgroundService {
             // Form Preview Tools
             { "winforms_render_form", RenderForm },
 
+            // Headless Direct WinForms Tools
+            { "winforms_headless_open_form", HeadlessOpenForm },
+            { "winforms_headless_close_form", HeadlessCloseForm },
+            { "winforms_headless_get_controls", HeadlessGetControls },
+            { "winforms_headless_get_grid_data", HeadlessGetGridData },
+            { "winforms_headless_set_grid_cell", HeadlessSetGridCell },
+            { "winforms_headless_invoke_method", HeadlessInvokeMethod },
+            { "winforms_headless_get_control_value", HeadlessGetControlValue },
+            { "winforms_headless_set_control_value", HeadlessSetControlValue },
+            { "winforms_headless_get_events", HeadlessGetEvents },
+
             // Discovery Tools
             { "winforms_get_element_tree", GetElementTree },
+            { "winforms_query_ui", QueryUi },
+            { "winforms_get_items", GetItems },
+            { "winforms_grid_action", GridAction },
+            { "winforms_pointer", Pointer },
+            { "winforms_overlaps", Overlaps },
+            { "winforms_windows", args => Task.FromResult(JsonSerializer.SerializeToElement(NativeWindows.Observe(GetIntArg(args, "pid")))) },
 
             // Condition & Toggle Tools
             { "winforms_wait_for_condition", WaitForCondition },
@@ -112,6 +132,7 @@ class AutomationServer : BackgroundService {
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
+            object? requestIdForError = null;
             try {
                 var request = JsonDocument.Parse(line).RootElement;
 
@@ -123,6 +144,7 @@ class AutomationServer : BackgroundService {
                 }
 
                 var requestId = GetRequestId(request);
+                requestIdForError = requestId;
                 var response = await ProcessRequest(request, requestId);
                 await writer.WriteLineAsync(JsonSerializer.Serialize(response));
                 await writer.FlushAsync(stoppingToken);
@@ -135,7 +157,7 @@ class AutomationServer : BackgroundService {
                 _telemetry.TrackException(ex);
                 var error = new {
                     jsonrpc = "2.0",
-                    id = (object?)null,
+                    id = requestIdForError,
                     error = new {
                         code = -32603,
                         message = "Internal error",
@@ -174,11 +196,21 @@ class AutomationServer : BackgroundService {
         var method = methodElement.GetString();
         if (method == "initialize") {
             _logger.LogInformation("Client initialized");
+            string protocolVersion = "2024-11-05";
+            if (request.TryGetProperty("params", out var initParams) &&
+                initParams.TryGetProperty("protocolVersion", out var protocolElement) &&
+                protocolElement.ValueKind == JsonValueKind.String) {
+                var requested = protocolElement.GetString();
+                if (string.Equals(requested, "2025-03-26", StringComparison.Ordinal)) {
+                    protocolVersion = "2025-03-26";
+                }
+            }
+
             return new {
                 jsonrpc = "2.0",
                 id = requestId,
                 result = new {
-                    protocolVersion = "2024-11-05",
+                    protocolVersion,
                     // Per MCP spec, capabilities.tools is an empty object {},
                     // not the tools list — tools are fetched via tools/list.
                     capabilities = new {
@@ -188,6 +220,52 @@ class AutomationServer : BackgroundService {
                         name = "fnWindowsMCP",
                         version = "1.0.0"
                     }
+                }
+            };
+        }
+
+        if (method == "ping") {
+            return new {
+                jsonrpc = "2.0",
+                id = requestId,
+                result = new { }
+            };
+        }
+
+        if (method == "logging/setLevel") {
+            return new {
+                jsonrpc = "2.0",
+                id = requestId,
+                result = new { }
+            };
+        }
+
+        if (method == "resources/list") {
+            return new {
+                jsonrpc = "2.0",
+                id = requestId,
+                result = new {
+                    resources = Array.Empty<object>()
+                }
+            };
+        }
+
+        if (method == "resources/templates/list") {
+            return new {
+                jsonrpc = "2.0",
+                id = requestId,
+                result = new {
+                    resourceTemplates = Array.Empty<object>()
+                }
+            };
+        }
+
+        if (method == "prompts/list") {
+            return new {
+                jsonrpc = "2.0",
+                id = requestId,
+                result = new {
+                    prompts = Array.Empty<object>()
                 }
             };
         }
@@ -267,7 +345,15 @@ class AutomationServer : BackgroundService {
             };
         }
 
-        throw new InvalidOperationException($"Unknown method: {method}");
+        return new {
+            jsonrpc = "2.0",
+            id = requestId,
+            error = new {
+                code = -32601,
+                message = "Method not found",
+                data = new { method }
+            }
+        };
     }
 
     private object GetToolDefinitions() {
@@ -299,6 +385,7 @@ class AutomationServer : BackgroundService {
                     type = "object",
                     properties = new
                     {
+                        elementId = new { type = "string", description = "Cached element ID (preferred)" },
                         elementPath = new { type = "string", description = "Path or identifier of the element" },
                         doubleClick = new { type = "boolean", description = "Double-click if true" }
                     },
@@ -314,6 +401,7 @@ class AutomationServer : BackgroundService {
                     type = "object",
                     properties = new
                     {
+                        elementId = new { type = "string", description = "Cached element ID (preferred)" },
                         elementPath = new { type = "string", description = "Path or identifier of the element" },
                         text = new { type = "string", description = "Text to type" },
                         clearFirst = new { type = "boolean", description = "Clear field before typing" }
@@ -348,7 +436,8 @@ class AutomationServer : BackgroundService {
                     {
                         path = new { type = "string", description = "Path to the executable" },
                         arguments = new { type = "string", description = "Command-line arguments (optional)" },
-                        workingDirectory = new { type = "string", description = "Working directory (optional)" }
+                        workingDirectory = new { type = "string", description = "Working directory (optional)" },
+                        isolatedDesktop = new { type = "boolean", description = "Launch on a hidden Windows desktop without using the user's mouse or keyboard. Default false. Fails if isolation is unavailable." }
                     },
                     required = new[] { "path" }
                 }
@@ -399,6 +488,157 @@ class AutomationServer : BackgroundService {
                     required = new[] { "designerFilePath" }
                 }
             },
+            // Headless direct .NET tools: no UIA, no focus, no keyboard.
+            new
+            {
+                name = "winforms_headless_open_form",
+                description = "Load a WinForms assembly, instantiate a Form on an internal STA thread, and return a headless session id.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        assemblyPath = new { type = "string", description = "Path to the built WinForms application assembly (.dll or .exe)" },
+                        formTypeName = new { type = "string", description = "Full type name or short class name of the Form to instantiate" },
+                        workingDirectory = new { type = "string", description = "Optional working directory. Defaults to the assembly directory." },
+                        constructorArgs = new { type = "array", description = "Optional constructor arguments. Primitive JSON values only.", items = new { type = new[] { "string", "number", "integer", "boolean", "null" } } },
+                        invokeLoad = new { type = "boolean", description = "Invoke the Form.OnLoad pipeline after construction. Default true." },
+                        showOffscreen = new { type = "boolean", description = "Show the form off-screen if the form requires a shown handle. Default false." },
+                        debugMode = new { type = "boolean", description = "Apply the target app's debug-form runtime bootstrap when available. Sets Development flags and Program.ServiceProvider. Default false." },
+                        devProfile = new { type = "string", description = "Optional development profile suffix used by compatible target apps." },
+                        offlineMode = new { type = "boolean", description = "When debugMode is true, force compatible target apps to use offline/local DB mode. Default true." }
+                    },
+                    required = new[] { "assemblyPath" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_close_form",
+                description = "Close and dispose a headless form session.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id returned by winforms_headless_open_form" }
+                    },
+                    required = new[] { "sessionId" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_get_controls",
+                description = "Return the direct WinForms control tree for a headless form session.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        depth = new { type = "integer", description = "Maximum depth to return. Default 4." }
+                    },
+                    required = new[] { "sessionId" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_get_grid_data",
+                description = "Read DataGridView data directly from the .NET object model, including internal column names and formatted values.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        gridName = new { type = "string", description = "DataGridView field/name. Omit only when the form has one grid." },
+                        startRow = new { type = "integer", description = "First row to return. Default 0." },
+                        rowCount = new { type = "integer", description = "Maximum rows to return. Default 50." },
+                        columns = new { type = "array", description = "Optional column indexes, Names, HeaderTexts, or DataPropertyNames.", items = new { type = new[] { "string", "integer" } } }
+                    },
+                    required = new[] { "sessionId" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_set_grid_cell",
+                description = "Set a DataGridView cell directly by row and column, committing edits and returning previous/new values.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        gridName = new { type = "string", description = "DataGridView field/name. Omit only when the form has one grid." },
+                        row = new { type = "integer", description = "Zero-based row index" },
+                        column = new { type = new[] { "string", "integer" }, description = "Column index, Name, HeaderText, or DataPropertyName" },
+                        value = new { type = new[] { "string", "number", "integer", "boolean", "null" }, description = "New cell value. Null clears the value." }
+                    },
+                    required = new[] { "sessionId", "row", "column", "value" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_invoke_method",
+                description = "Invoke a public or private instance method on the headless Form.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        methodName = new { type = "string", description = "Method name to invoke" },
+                        args = new { type = "array", description = "Optional primitive JSON arguments", items = new { type = new[] { "string", "number", "integer", "boolean", "null" } } }
+                    },
+                    required = new[] { "sessionId", "methodName" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_get_control_value",
+                description = "Read a direct WinForms control value by control name or private field name.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        controlName = new { type = "string", description = "Control Name or private field name" }
+                    },
+                    required = new[] { "sessionId", "controlName" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_set_control_value",
+                description = "Set a direct WinForms control value by control name or private field name.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        controlName = new { type = "string", description = "Control Name or private field name" },
+                        value = new { type = new[] { "string", "number", "integer", "boolean", "null" }, description = "New control value" }
+                    },
+                    required = new[] { "sessionId", "controlName", "value" }
+                }
+            },
+            new
+            {
+                name = "winforms_headless_get_events",
+                description = "Read recent direct WinForms events captured from the headless session.",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "Headless session id" },
+                        afterSequence = new { type = "integer", description = "Return events after this sequence. Default 0." },
+                        maxEvents = new { type = "integer", description = "Maximum events to return. Default 100." }
+                    },
+                    required = new[] { "sessionId" }
+                }
+            },
             new
             {
                 name = "winforms_select_item",
@@ -411,7 +651,8 @@ class AutomationServer : BackgroundService {
                     {
                         elementId = new { type = "string", description = "Cached element ID of the selection control (combo box, list box, etc.)" },
                         value = new { type = "string", description = "Text of the item to select (case-insensitive match). Provide this or index." },
-                        index = new { type = "integer", description = "Zero-based index of the item to select. Provide this or value." }
+                        index = new { type = "integer", description = "Zero-based index of the item to select. Provide this or value." },
+                        append = new { type = "boolean", description = "Add to a native list's multiple selection. Default false replaces the selection." }
                     },
                     required = new[] { "elementId" }
                 }
@@ -434,9 +675,89 @@ class AutomationServer : BackgroundService {
             },
             new
             {
+                name = "winforms_windows",
+                description = "Quick native window discovery by PID, including owned forms, blocking modals and MessageBox. Avoids UIA traversal of a disabled owner.",
+                inputSchema = new { type = "object", properties = new { pid = new { type = "integer" } }, required = new[] { "pid" } }
+            },
+            new
+            {
+                name = "winforms_overlaps",
+                description = "Detect intersecting visible native child controls. Normal parent containment is excluded.",
+                inputSchema = new {
+                    type = "object",
+                    properties = new { pid = new { type = "integer" }, windowHandle = new { type = "string" },
+                        limit = new { type = "integer", minimum = 1, maximum = 10 } },
+                    required = new[] { "pid", "windowHandle" }
+                }
+            },
+            new
+            {
+                name = "winforms_pointer",
+                description = "Queue a click or drag on a native WinForms control using client coordinates. Useful for custom painted maps. Read the resulting state after the queued input.",
+                inputSchema = new {
+                    type = "object",
+                    properties = new {
+                        elementId = new { type = "string" },
+                        x = new { type = "integer" }, y = new { type = "integer" },
+                        toX = new { type = "integer" }, toY = new { type = "integer" }
+                    },
+                    required = new[] { "elementId", "x", "y" }
+                }
+            },
+            new
+            {
+                name = "winforms_grid_action",
+                description = "Select rows or cells, toggle checkbox cells, or request deletion of selected rows through the application's UI. Deletion succeeds only when the row count confirms it.",
+                inputSchema = new {
+                    type = "object",
+                    properties = new {
+                        elementId = new { type = "string" },
+                        action = new { type = "string", @enum = new[] { "select-rows", "select-cells", "toggle-cells", "delete-rows" } },
+                        rows = new { type = "array", items = new { type = "integer" }, maxItems = 20 },
+                        columns = new { type = "array", items = new { type = "integer" }, maxItems = 20 },
+                        append = new { type = "boolean" }
+                    },
+                    required = new[] { "elementId", "action", "rows" }
+                }
+            },
+            new
+            {
+                name = "winforms_get_items",
+                description = "Read a bounded page of real native WinForms combo box options, including indices and total count.",
+                inputSchema = new {
+                    type = "object",
+                    properties = new {
+                        elementId = new { type = "string" },
+                        start = new { type = "integer", minimum = 0 },
+                        count = new { type = "integer", minimum = 0, maximum = 20 }
+                    },
+                    required = new[] { "elementId" }
+                }
+            },
+            new
+            {
+                name = "winforms_query_ui",
+                description = "Prefer this for focused UI inspection. Resolve automationId or cached elementId, then return a compact bounded neighbourhood. Optional Graphify graphPath and symbol attach source relations without reading source files.",
+                inputSchema = new {
+                    type = "object",
+                    properties = new {
+                        pid = new { type = "integer" },
+                        elementId = new { type = "string" },
+                        automationId = new { type = "string" },
+                        name = new { type = "string", description = "Exact accessible name when AutomationId is absent." },
+                        windowHandle = new { type = "string", description = "Native window handle from winforms_windows, checked against pid. Use this for modals." },
+                        depth = new { type = "integer", minimum = 1, maximum = 3, description = "Default 1." },
+                        maxElements = new { type = "integer", minimum = 1, maximum = 10, description = "Default 5." },
+                        graphPath = new { type = "string", description = "Absolute path to an existing Graphify graph.json." },
+                        symbol = new { type = "string", description = "Exact source symbol. Defaults to automationId. No inferred event bindings." }
+                    }
+                }
+            },
+            new
+            {
                 name = "winforms_get_element_tree",
                 description = "Get the UI element tree as structured JSON. Each element is cached with an elementId for subsequent tool calls. " +
-                    "Use this to discover UI structure before interacting with elements.",
+                    "For routine inspection prefer winforms_query_ui, which returns a compact bounded neighbourhood.",
                 inputSchema = new
                 {
                     type = "object",
@@ -798,6 +1119,7 @@ class AutomationServer : BackgroundService {
             var automation = _session.GetAutomation();
             var pid = GetIntArg(args, "pid");
             var automationId = GetStringArg(args, "automationId");
+            var accessibleName = GetStringArg(args, "name");
             var name = GetStringArg(args, "name");
             var className = GetStringArg(args, "className");
 
@@ -826,7 +1148,9 @@ class AutomationServer : BackgroundService {
 
     private Task<JsonElement> ClickElement(JsonElement args) {
         try {
-            var elementId = GetStringArg(args, "elementId") ?? throw new ArgumentException("elementId is required");
+            var elementId = GetStringArg(args, "elementId")
+                ?? GetStringArg(args, "elementPath")
+                ?? throw new ArgumentException("elementId (or elementPath) is required");
             var doubleClick = GetBoolArg(args, "doubleClick", false);
 
             var element = _session.GetElement(elementId);
@@ -845,7 +1169,9 @@ class AutomationServer : BackgroundService {
 
     private Task<JsonElement> TypeText(JsonElement args) {
         try {
-            var elementId = GetStringArg(args, "elementId") ?? throw new ArgumentException("elementId is required");
+            var elementId = GetStringArg(args, "elementId")
+                ?? GetStringArg(args, "elementPath")
+                ?? throw new ArgumentException("elementId (or elementPath) is required");
             var text = GetStringArg(args, "text") ?? "";
             var clearFirst = GetBoolArg(args, "clearFirst", false);
 
@@ -865,7 +1191,9 @@ class AutomationServer : BackgroundService {
 
     private Task<JsonElement> SetValue(JsonElement args) {
         try {
-            var elementId = GetStringArg(args, "elementId") ?? throw new ArgumentException("elementId is required");
+            var elementId = GetStringArg(args, "elementId")
+                ?? GetStringArg(args, "elementPath")
+                ?? throw new ArgumentException("elementId (or elementPath) is required");
             var value = GetStringArg(args, "value") ?? "";
 
             var element = _session.GetElement(elementId);
@@ -887,6 +1215,9 @@ class AutomationServer : BackgroundService {
         "value", "text", "isChecked", "toggleState", "isSelected", "selectedItem",
         "items", "itemCount", "boundingRectangle", "isExpanded", "min", "max", "current"
     };
+    private static readonly HashSet<string> SupportedPropertyNamesNormalized = new(
+        SupportedPropertyNames.Select(n => n.ToLowerInvariant()),
+        StringComparer.Ordinal);
 
     private static readonly string SupportedPropertyList =
         "Supported property names: " +
@@ -911,7 +1242,7 @@ class AutomationServer : BackgroundService {
                 return Task.FromResult(JsonDocument.Parse("{\"success\": false, \"error\": \"Element not found in session\"}").RootElement);
 
             // Check if the property name is recognized before querying
-            if (!SupportedPropertyNames.Contains(propertyName.ToLower())) {
+            if (!SupportedPropertyNamesNormalized.Contains(propertyName.ToLowerInvariant())) {
                 var json = $"{{\"success\": false, \"error\": \"Unknown property '{EscapeJson(propertyName)}'. {EscapeJson(SupportedPropertyList)}\"}}";
                 return Task.FromResult(JsonDocument.Parse(json).RootElement);
             }
@@ -933,9 +1264,12 @@ class AutomationServer : BackgroundService {
             var path = GetStringArg(args, "path") ?? throw new ArgumentException("path is required");
             var arguments = GetStringArg(args, "arguments");
             var workingDirectory = GetStringArg(args, "workingDirectory");
+            var isolatedDesktop = args.TryGetProperty("isolatedDesktop", out var isolated) && isolated.GetBoolean();
 
             var automation = _session.GetAutomation();
-            var process = automation.LaunchApp(path, arguments, workingDirectory);
+            var process = isolatedDesktop
+                ? automation.LaunchApp(path, arguments, workingDirectory, true)
+                : automation.LaunchApp(path, arguments, workingDirectory);
 
             _session.CacheProcess(process.Id, process);
 
@@ -996,6 +1330,18 @@ class AutomationServer : BackgroundService {
                 ["mainWindowTitle"] = status["mainWindowTitle"],
                 ["stderr"] = status["stderr"]
             };
+
+            if (status.TryGetValue("windowCount", out var windowCount))
+                jsonObj["windowCount"] = windowCount;
+
+            if (status.TryGetValue("hasModalDialog", out var hasModalDialog))
+                jsonObj["hasModalDialog"] = hasModalDialog;
+
+            if (status.TryGetValue("modalDialogTitle", out var modalDialogTitle))
+                jsonObj["modalDialogTitle"] = modalDialogTitle;
+
+            if (status.TryGetValue("modalDialog", out var modalDialog))
+                jsonObj["modalDialog"] = modalDialog;
 
             var json = JsonSerializer.Serialize(jsonObj);
             return Task.FromResult(JsonDocument.Parse(json).RootElement);
@@ -1150,13 +1496,70 @@ class AutomationServer : BackgroundService {
         }
     }
 
+    private Task<JsonElement> Overlaps(JsonElement args) {
+        try {
+            var handle = GetStringArg(args, "windowHandle") ?? "";
+            return Task.FromResult(JsonSerializer.SerializeToElement(NativeOverlaps.Inspect(GetIntArg(args, "pid"),
+                (IntPtr)Convert.ToInt64(handle, handle.StartsWith("0x") ? 16 : 10), GetIntArg(args, "limit", 5))));
+        } catch (Exception ex) {
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false, error = ex.Message }));
+        }
+    }
+
+    private Task<JsonElement> Pointer(JsonElement args) {
+        try {
+            var element = _session.GetElement(GetStringArg(args, "elementId") ?? "");
+            if (element == null) throw new ArgumentException("Element not found in session.");
+            return Task.FromResult(JsonSerializer.SerializeToElement(NativePointer.Apply(element,
+                GetIntArg(args, "x"), GetIntArg(args, "y"), GetNullableIntArg(args, "toX"), GetNullableIntArg(args, "toY"))));
+        } catch (Exception ex) {
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false, error = ex.Message }));
+        }
+    }
+
+    private Task<JsonElement> GridAction(JsonElement args) {
+        try {
+            var element = _session.GetElement(GetStringArg(args, "elementId") ?? "");
+            if (element == null) throw new ArgumentException("Element not found in session.");
+            var rows = args.GetProperty("rows").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+            var columns = args.TryGetProperty("columns", out var cols) ? cols.EnumerateArray().Select(v => v.GetInt32()).ToArray() : Array.Empty<int>();
+            bool append = args.TryGetProperty("append", out var add) && add.ValueKind == JsonValueKind.True;
+            return Task.FromResult(JsonSerializer.SerializeToElement(GridActions.Execute(element,
+                GetStringArg(args, "action") ?? "", rows, columns, append)));
+        } catch (Exception ex) {
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false, error = ex.Message }));
+        }
+    }
+
+    private Task<JsonElement> GetItems(JsonElement args) {
+        try {
+            var element = _session.GetElement(GetStringArg(args, "elementId") ?? "");
+            if (element == null) throw new ArgumentException("Element not found in session.");
+            var handle = (IntPtr)element.Properties.NativeWindowHandle.Value;
+            var result = NativeListItems.Supports(handle)
+                ? NativeListItems.Page(handle, GetIntArg(args, "start", 0), GetIntArg(args, "count", 5))
+                : NativeComboItems.Page(handle, GetIntArg(args, "start", 0), GetIntArg(args, "count", 5));
+            return Task.FromResult(JsonSerializer.SerializeToElement(result));
+        } catch (Exception ex) {
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false, error = ex.Message }));
+        }
+    }
+
+    private Task<JsonElement> QueryUi(JsonElement args) {
+        var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args.GetRawText()) ?? new();
+        values["compact"] = JsonSerializer.SerializeToElement(true);
+        values["depth"] = JsonSerializer.SerializeToElement(Math.Clamp(GetIntArg(args, "depth", 1), 1, 3));
+        values["maxElements"] = JsonSerializer.SerializeToElement(Math.Clamp(GetIntArg(args, "maxElements", 5), 1, 10));
+        return GetElementTree(JsonSerializer.SerializeToElement(values));
+    }
+
     private Task<JsonElement> GetElementTree(JsonElement args) {
         try {
             var automation = _session.GetAutomation();
             var pid = GetIntArg(args, "pid");
             var elementId = GetStringArg(args, "elementId");
-            var depth = GetIntArg(args, "depth", 3);
-            var maxElements = GetIntArg(args, "maxElements", 50);
+            var depth = Math.Clamp(GetIntArg(args, "depth", 3), 1, 8);
+            var maxElements = Math.Clamp(GetIntArg(args, "maxElements", 50), 1, 100);
 
             AutomationElement? root = null;
 
@@ -1164,6 +1567,10 @@ class AutomationServer : BackgroundService {
                 root = _session.GetElement(elementId!);
                 if (root == null)
                     return Task.FromResult(JsonDocument.Parse("{\"success\": false, \"error\": \"Element not found in session\"}").RootElement);
+            }
+            else if (pid > 0 && !string.IsNullOrEmpty(GetStringArg(args, "windowHandle"))) {
+                var handle = GetStringArg(args, "windowHandle")!;
+                root = automation.GetWindowElement(pid, (IntPtr)Convert.ToInt64(handle, handle.StartsWith("0x") ? 16 : 10));
             }
             else if (pid > 0) {
                 root = automation.GetMainWindow(pid);
@@ -1174,9 +1581,38 @@ class AutomationServer : BackgroundService {
             if (root == null)
                 return Task.FromResult(JsonDocument.Parse("{\"success\": false, \"error\": \"Either pid or elementId must be provided\"}").RootElement);
 
+            bool compact = args.TryGetProperty("compact", out var compactArg) && compactArg.ValueKind == JsonValueKind.True;
+            var accessibleName = GetStringArg(args, "name");
+            var automationId = GetStringArg(args, "automationId");
+            if (compact && !string.IsNullOrEmpty(automationId)) {
+                root = root.Properties.AutomationId.ValueOrDefault == automationId ? root : root.FindFirstDescendant(cf => cf.ByAutomationId(automationId));
+                if (root == null)
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false, error = "Control not found", automationId }));
+            }
+            else if (compact && !string.IsNullOrEmpty(accessibleName)) {
+                var matches = root.FindAllDescendants(cf => cf.ByName(accessibleName));
+                if (matches.Length != 1)
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new { success = false,
+                        error = matches.Length == 0 ? "Control not found" : "Ambiguous name. Use automationId or a scoped elementId.", matches = matches.Length }));
+                root = matches[0];
+            }
             var tree = automation.GetElementTree(root, depth, maxElements, el => _session.CacheElement(el));
 
-            var json = JsonSerializer.Serialize(new { success = true, tree, elementCount = tree.Count });
+            if (compact) {
+                var graphPath = GetStringArg(args, "graphPath");
+                var symbol = GetStringArg(args, "symbol") ?? automationId;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new {
+                    success = true,
+                    root = new { elementId = _session.CacheElement(root), automationId = root.Properties.AutomationId.ValueOrDefault, name = root.Properties.Name.ValueOrDefault,
+                        type = root.ControlType.ToString(), enabled = root.Properties.IsEnabled.ValueOrDefault,
+                        offscreen = root.Properties.IsOffscreen.ValueOrDefault },
+                    nodes = UiGraphView.Compact(tree, maxElements),
+                    limit = maxElements,
+                    possiblyTruncated = UiGraphView.Count(tree) >= maxElements,
+                    code = UiGraphView.Code(graphPath, symbol, maxElements)
+                }));
+            }
+            var json = JsonSerializer.Serialize(new { success = true, tree, elementCount = UiGraphView.Count(tree) });
             return Task.FromResult(JsonDocument.Parse(json).RootElement);
         }
         catch (Exception ex) {
@@ -1195,7 +1631,9 @@ class AutomationServer : BackgroundService {
                 return Task.FromResult(JsonDocument.Parse("{\"success\": false, \"error\": \"Element not found in session\"}").RootElement);
 
             var automation = _session.GetAutomation();
-            var selectedValue = automation.SelectItem(element, value, index);
+            var selectedValue = GetBoolArg(args, "append", false)
+                ? NativeListItems.Select((IntPtr)element.Properties.NativeWindowHandle.Value, value, index, true)
+                : automation.SelectItem(element, value, index);
 
             var json = $"{{\"success\": true, \"selectedValue\": \"{EscapeJson(selectedValue)}\"}}";
             return Task.FromResult(JsonDocument.Parse(json).RootElement);
@@ -1211,9 +1649,14 @@ class AutomationServer : BackgroundService {
             var pid = GetNullableIntArg(args, "pid");
 
             var automation = _session.GetAutomation();
-            automation.ClickMenuItem(menuPath, pid);
+            var clickResult = automation.ClickMenuItem(menuPath, pid);
+            var response = new Dictionary<string, object?> {
+                ["success"] = true,
+                ["result"] = clickResult
+            };
 
-            return Task.FromResult(JsonDocument.Parse("{\"success\": true}").RootElement);
+            var json = JsonSerializer.Serialize(response);
+            return Task.FromResult(JsonDocument.Parse(json).RootElement);
         }
         catch (Exception ex) {
             return Task.FromResult(JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement);
@@ -1326,6 +1769,9 @@ class AutomationServer : BackgroundService {
             // Cache each window element for subsequent operations
             for (int i = 0; i < windows.Count; i++) {
                 windows[i]["windowIndex"] = i;
+                var handle = new IntPtr(Convert.ToInt64(windows[i]["nativeWindowHandle"]));
+                try { windows[i]["elementId"] = _session.CacheElement(automation.GetWindowElement(pid, handle)); }
+                catch (Exception ex) { windows[i]["elementError"] = ex.Message; }
             }
 
             var result = new Dictionary<string, object?> {
@@ -1592,7 +2038,155 @@ class AutomationServer : BackgroundService {
         }
     }
 
+    private async Task<JsonElement> HeadlessOpenForm(JsonElement args) {
+        try {
+            var assemblyPath = GetStringArg(args, "assemblyPath") ?? throw new ArgumentException("assemblyPath is required");
+            var formTypeName = GetStringArg(args, "formTypeName");
+            var workingDirectory = GetStringArg(args, "workingDirectory");
+            var invokeLoad = GetBoolArg(args, "invokeLoad", true);
+            var showOffscreen = GetBoolArg(args, "showOffscreen");
+            var debugMode = GetBoolArg(args, "debugMode");
+            var devProfile = GetStringArg(args, "devProfile");
+            var offlineMode = GetBoolArg(args, "offlineMode", true);
+            JsonElement? constructorArgs = args.TryGetProperty("constructorArgs", out var ctorArgs)
+                ? ctorArgs.Clone()
+                : null;
+
+            var result = await _headless.OpenFormAsync(
+                assemblyPath,
+                formTypeName,
+                workingDirectory,
+                constructorArgs,
+                invokeLoad,
+                showOffscreen,
+                debugMode,
+                devProfile,
+                offlineMode);
+
+            return ToJsonElement(result);
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\", \"details\": \"{EscapeJson(ex.ToString())}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessCloseForm(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            return ToJsonElement(await _headless.CloseFormAsync(sessionId));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\", \"details\": \"{EscapeJson(ex.ToString())}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessGetControls(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var depth = GetIntArg(args, "depth", 4);
+            return ToJsonElement(await _headless.GetControlsAsync(sessionId, depth));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessGetGridData(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var gridName = GetStringArg(args, "gridName");
+            var startRow = GetIntArg(args, "startRow", 0);
+            var rowCount = GetIntArg(args, "rowCount", 50);
+            JsonElement? columns = args.TryGetProperty("columns", out var cols)
+                ? cols.Clone()
+                : null;
+
+            return ToJsonElement(await _headless.GetGridDataAsync(sessionId, gridName, startRow, rowCount, columns));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessSetGridCell(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var gridName = GetStringArg(args, "gridName");
+            var row = GetIntArg(args, "row");
+            if (!args.TryGetProperty("column", out var column))
+                throw new ArgumentException("column is required");
+            if (!args.TryGetProperty("value", out var value))
+                throw new ArgumentException("value is required");
+
+            return ToJsonElement(await _headless.SetGridCellAsync(
+                sessionId,
+                gridName,
+                row,
+                column.Clone(),
+                value.Clone()));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessInvokeMethod(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var methodName = GetStringArg(args, "methodName") ?? throw new ArgumentException("methodName is required");
+            JsonElement? methodArgs = args.TryGetProperty("args", out var argsProp)
+                ? argsProp.Clone()
+                : null;
+
+            return ToJsonElement(await _headless.InvokeMethodAsync(sessionId, methodName, methodArgs));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\", \"details\": \"{EscapeJson(ex.ToString())}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessGetControlValue(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var controlName = GetStringArg(args, "controlName") ?? throw new ArgumentException("controlName is required");
+            return ToJsonElement(await _headless.GetControlValueAsync(sessionId, controlName));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessSetControlValue(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var controlName = GetStringArg(args, "controlName") ?? throw new ArgumentException("controlName is required");
+            if (!args.TryGetProperty("value", out var value))
+                throw new ArgumentException("value is required");
+
+            return ToJsonElement(await _headless.SetControlValueAsync(sessionId, controlName, value.Clone()));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
+    private async Task<JsonElement> HeadlessGetEvents(JsonElement args) {
+        try {
+            var sessionId = GetStringArg(args, "sessionId") ?? throw new ArgumentException("sessionId is required");
+            var afterSequence = GetNullableIntArg(args, "afterSequence") ?? 0;
+            var maxEvents = GetIntArg(args, "maxEvents", 100);
+            return ToJsonElement(await _headless.GetEventsAsync(sessionId, afterSequence, maxEvents));
+        }
+        catch (Exception ex) {
+            return JsonDocument.Parse($"{{\"success\": false, \"error\": \"{EscapeJson(ex.Message)}\"}}").RootElement;
+        }
+    }
+
     // Helper methods
+    private JsonElement ToJsonElement(object value) {
+        return JsonDocument.Parse(JsonSerializer.Serialize(value)).RootElement;
+    }
+
     private string? GetStringArg(JsonElement args, string key) {
         if (args.ValueKind == JsonValueKind.Null)
             return null;

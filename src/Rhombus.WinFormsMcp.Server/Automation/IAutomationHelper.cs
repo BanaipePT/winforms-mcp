@@ -21,6 +21,7 @@ public interface IAutomationHelper : IDisposable {
     /// Launch a WinForms application
     /// </summary>
     Process LaunchApp(string path, string? arguments = null, string? workingDirectory = null);
+    Process LaunchApp(string path, string? arguments, string? workingDirectory, bool isolatedDesktop);
 
     /// <summary>
     /// Attach to a running process
@@ -36,6 +37,7 @@ public interface IAutomationHelper : IDisposable {
     /// Get main window element of a process
     /// </summary>
     AutomationElement? GetMainWindow(int pid);
+    AutomationElement GetWindowElement(int pid, IntPtr handle);
 
     /// <summary>
     /// Find element by AutomationId
@@ -142,7 +144,7 @@ public interface IAutomationHelper : IDisposable {
     /// </summary>
     /// <param name="menuPath">Array of menu item names forming the path (e.g. ["File", "Save As"])</param>
     /// <param name="pid">Optional process ID to scope the search to a specific window</param>
-    void ClickMenuItem(string[] menuPath, int? pid = null);
+    Dictionary<string, object?> ClickMenuItem(string[] menuPath, int? pid = null);
 
     /// <summary>
     /// Switch the calling thread to a process's desktop, execute an action, then restore.

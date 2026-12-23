@@ -15,6 +15,7 @@ using Moq;
 using Rhombus.WinFormsMcp.Rendering;
 using Rhombus.WinFormsMcp.Server;
 using Rhombus.WinFormsMcp.Server.Automation;
+using Rhombus.WinFormsMcp.Server.Headless;
 
 /// <summary>
 /// Tests for the take_screenshot tool's base64 image return behavior.
@@ -198,7 +199,9 @@ public class TakeScreenshotTests {
         var rendererPool = new RendererProcessPool(new MemoryCache(new MemoryCacheOptions()), Options.Create(new McpServerOptions()));
         var telemetry = new NullTelemetry();
         var lifetime = new Mock<IHostApplicationLifetime>().Object;
-        var server = new AutomationServer(session, rendererPool, telemetry, lifetime, NullLogger<AutomationServer>.Instance);
+        using var headlessHost = new HeadlessWinFormsHost(
+            NullLogger<HeadlessWinFormsHost>.Instance);
+        var server = new AutomationServer(session, headlessHost, rendererPool, telemetry, lifetime, NullLogger<AutomationServer>.Instance);
 
         // We test by sending an initialize + tools/list request through the server
         // But since RunAsync reads from Console.In, we'll test by checking the

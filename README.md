@@ -67,6 +67,21 @@ One line in your MCP config. Now the agent can:
 
 > **Note:** Keep the extracted folder structure intact — `render_form` needs the `rendererhost/` subdirectory alongside the exe.
 
+**Local source build** (recommended when using a patched fork):
+
+```json
+{
+  "mcpServers": {
+    "winforms-mcp": {
+      "command": "dotnet",
+      "args": ["C:/path/to/winforms-mcp/src/Rhombus.WinFormsMcp.Server/bin/Release/net9.0-windows8.0/winformsmcp.dll"]
+    }
+  }
+}
+```
+
+Use the `net9.0-windows8.0` build when you want direct headless loading of `net9` WinForms applications. The `net8.0-windows` build remains available for older clients.
+
 That's it. The agent can now see and interact with any WinForms application on your machine.
 
 ## Tools
@@ -76,6 +91,7 @@ That's it. The agent can now see and interact with any WinForms application on y
 | **Process** | `launch_app` `attach_to_process` `close_app` `get_process_status` | Start, attach to, and manage Windows processes |
 | **Discovery** | `find_element` `element_exists` `wait_for_element` `get_element_tree` | Locate UI elements by AutomationId, name, class, or control type |
 | **Interaction** | `click_element` `type_text` `set_value` `select_item` `click_menu_item` `drag_drop` `send_keys` | Click buttons, fill text boxes, select combo items, navigate menus |
+| **Direct headless** | `headless_open_form` `headless_get_grid_data` `headless_set_grid_cell` `headless_invoke_method` `headless_get_events` | Load a form on an internal STA thread and interact with WinForms controls directly, without UIA or focus |
 | **Visual** | `take_screenshot` `render_form` | Capture running apps or render `.Designer.cs` to PNG |
 
 ## Cross-framework rendering
@@ -111,6 +127,22 @@ Set `HEADLESS=true` to launch apps on a hidden Windows desktop (`CreateDesktop` 
 ```
 
 > **Note:** `send_keys` and `drag_drop` require input simulation and only work on the visible desktop. Use `type_text`/`set_value` and `click_element` for headless processes.
+
+`set_value` now performs post-write verification and includes a DateTimePicker-specific path. If the requested value is not actually applied, the tool returns an explicit error instead of a false success.
+
+`click_element`, `type_text`, and `set_value` accept both `elementId` (preferred) and `elementPath` for compatibility with older clients.
+
+### Direct headless Form sessions
+
+The `winforms_headless_*` tools bypass UIA completely. `winforms_headless_open_form` loads the target assembly, creates the requested `Form` on an internal STA thread, and returns a `sessionId`. Follow-up tools use the direct WinForms object model:
+
+- `winforms_headless_get_controls` returns the control tree using `Control.Name` and field names.
+- `winforms_headless_get_grid_data` reads `DataGridView` rows, columns, `Name`, `HeaderText`, `DataPropertyName`, raw values, and formatted values.
+- `winforms_headless_set_grid_cell` sets cells directly by row and column index/name/header/data property, commits edits, and records grid events.
+- `winforms_headless_invoke_method` invokes public or private form methods, including event handlers when no args are provided.
+- `winforms_headless_get_events` returns captured form/control/grid events for realtime feedback.
+
+For `net9` target apps, run the MCP server from `bin/<Configuration>/net9.0-windows8.0/winformsmcp.dll`; a `net8` MCP process cannot load `net9` application assemblies in-process.
 
 ## Environment variables
 

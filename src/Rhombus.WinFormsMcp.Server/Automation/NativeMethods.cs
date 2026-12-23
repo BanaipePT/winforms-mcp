@@ -267,6 +267,17 @@ internal static class NativeMethods {
         return found;
     }
 
+    public static List<IntPtr> FindWindowsOnDesktop(IntPtr desktop, int pid) {
+        var windows = new List<IntPtr>();
+        if (!EnumDesktopWindows(desktop, (hwnd, _) => {
+            GetWindowThreadProcessId(hwnd, out var owner);
+            if (owner == (uint)pid) windows.Add(hwnd);
+            return true;
+        }, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot enumerate the target desktop.");
+        return windows;
+    }
+
     // ── Desktop Thread Switching ──
 
     /// <summary>
