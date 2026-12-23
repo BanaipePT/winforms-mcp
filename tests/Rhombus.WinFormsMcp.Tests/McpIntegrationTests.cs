@@ -277,11 +277,8 @@ namespace Test {
 
             var firstBlock = content[0];
             var blockType = firstBlock.GetProperty("type").GetString();
-            if (blockType == "text") {
-                Assert.Ignore("render_form returned text instead of image — GUI/DesignSurface not available (headless CI)");
-            }
             Assert.That(blockType, Is.EqualTo("image"),
-                "Content block type should be 'image'");
+                $"Content block type should be 'image'. Actual response: {firstBlock}");
             Assert.That(firstBlock.GetProperty("mimeType").GetString(), Is.EqualTo("image/png"),
                 "MIME type should be image/png");
 
@@ -311,9 +308,7 @@ namespace Test {
     public async Task ClaudeMcpGet_ShowsServerWithAllTools() {
         // Check claude CLI is available
         var claudePath = FindClaude();
-        if (claudePath == null) {
-            Assert.Ignore("Claude CLI not found on PATH — skipping claude mcp integration test");
-        }
+        Assert.That(claudePath, Is.Not.Null, "Install Claude CLI or set CLAUDE_CLI_PATH for this integration test.");
 
         // Create a temp directory with .mcp.json pointing to our server
         var tempDir = Path.Combine(Path.GetTempPath(), $"mcp_claude_test_{Guid.NewGuid():N}");
@@ -369,6 +364,10 @@ namespace Test {
     }
 
     private static string? FindClaude() {
+        var configured = Environment.GetEnvironmentVariable("CLAUDE_CLI_PATH");
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
+        var native = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "claude.exe");
+        if (File.Exists(native)) return native;
         try {
             var psi = new ProcessStartInfo {
                 FileName = "claude",

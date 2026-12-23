@@ -35,6 +35,7 @@
     <ProjectReference Include="../../src/Rhombus.WinFormsMcp.Server/Rhombus.WinFormsMcp.Server.csproj" />
     <ProjectReference Include="../../src/Rhombus.WinFormsMcp.Rendering/Rhombus.WinFormsMcp.Rendering.csproj" />
     <ProjectReference Include="../../src/Rhombus.WinFormsMcp.TestApp/Rhombus.WinFormsMcp.TestApp.csproj" />
+    <ProjectReference Include="../../src/Rhombus.WinFormsMcp.RendererHost/Rhombus.WinFormsMcp.RendererHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>
@@ -42,4 +43,13 @@
     <None Include="TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <Target Name="CopyRendererHostForTests" AfterTargets="Build">
+    <ItemGroup>
+      <RendererHostFiles Include="$(MSBuildProjectDirectory)/../../src/Rhombus.WinFormsMcp.RendererHost/bin/$(Configuration)/$(TargetFramework)/**/*" />
+    </ItemGroup>
+    <Error Condition="'@(RendererHostFiles)' == ''" Text="RendererHost output is required for rendering integration tests." />
+    <Copy SourceFiles="@(RendererHostFiles)"
+          DestinationFiles="@(RendererHostFiles->'$(OutDir)rendererhost/$(TargetFramework)/%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 </Project>

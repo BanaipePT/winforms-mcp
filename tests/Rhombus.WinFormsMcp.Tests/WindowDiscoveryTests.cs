@@ -23,8 +23,8 @@ public class WindowDiscoveryTests
         Assert.That(() => { main = automation.GetMainWindow(process.Id); return main != null; }, Is.True.After(10000, 100));
         var visible = JsonSerializer.SerializeToElement(NativeWindows.Observe(process.Id));
         Assert.That(visible.GetProperty("windows").GetArrayLength(), Is.Zero, "No fixture window may appear on the user's desktop.");
-        var isolated = JsonSerializer.SerializeToElement(automation.ObserveWindows(process.Id));
-        Assert.That(isolated.GetProperty("windows").GetArrayLength(), Is.GreaterThan(0), "Native discovery must inspect the process's isolated desktop.");
+        Assert.That(() => JsonSerializer.SerializeToElement(automation.ObserveWindows(process.Id)).GetProperty("windows").GetArrayLength(),
+            Is.GreaterThan(0).After(10000, 100), "Native discovery must inspect the process's isolated desktop once the fixture is visible.");
         Assert.Throws<InvalidOperationException>(() => automation.SendKeys("x"));
         Assert.Throws<InvalidOperationException>(() => automation.SendKeys("x", process.Id));
         automation.ClickMenuItem(new[] { "MCP", "Abrir detalhe" }, process.Id);

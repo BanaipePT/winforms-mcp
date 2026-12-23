@@ -342,30 +342,35 @@ public class ElementTreeTests {
 /// <summary>
 /// Tests for the concrete AutomationHelper.GetElementTree implementation.
 /// These test the actual tree-building logic using a real AutomationHelper
-/// against the desktop (no launched apps required).
+/// against an owned fixture on an isolated desktop.
 /// </summary>
 public class AutomationHelperElementTreeTests {
     private AutomationHelper? _automation;
+    private System.Diagnostics.Process? _process;
+    private AutomationElement? _root;
 
-    [SetUp]
+    [OneTimeSetUp]
     public void Setup() {
         _automation = new AutomationHelper();
+        var executable = Path.Combine(TestContext.CurrentContext.TestDirectory, "Rhombus.WinFormsMcp.TestApp.exe");
+        Assert.That(File.Exists(executable), Is.True, "Build the referenced TestApp before running the UI tests.");
+        _process = _automation.LaunchApp(executable, null, null, isolatedDesktop: true);
+        Assert.That(() => { _root = _automation.GetMainWindow(_process.Id); return _root != null; }, Is.True.After(10000, 100));
+        Assert.That(() => _automation.GetElementTree(_root!, depth: 1, maxElements: 1).Count,
+            Is.EqualTo(1).After(10000, 100), "Wait for the fixture's controls, not only its window handle.");
     }
 
-    [TearDown]
+    [OneTimeTearDown]
     public void TearDown() {
+        if (_process != null && !_process.HasExited) _automation?.CloseApp(_process.Id, true);
+        _process?.Dispose();
         _automation?.Dispose();
     }
 
     [Test]
     public void TestGetElementTreeWithDepthZeroReturnsEmpty() {
         // GetElementTree with depth=0 should return no children
-        // We need a root element - use the desktop
-        var desktop = GetDesktop();
-        if (desktop == null) {
-            Assert.Ignore("Cannot get desktop element in this environment");
-            return;
-        }
+        var desktop = GetRoot();
 
         var result = _automation!.GetElementTree(desktop, depth: 0, maxElements: 50);
         Assert.That(result, Is.Not.Null);
@@ -374,11 +379,7 @@ public class AutomationHelperElementTreeTests {
 
     [Test]
     public void TestGetElementTreeWithMaxElementsZeroReturnsEmpty() {
-        var desktop = GetDesktop();
-        if (desktop == null) {
-            Assert.Ignore("Cannot get desktop element in this environment");
-            return;
-        }
+        var desktop = GetRoot();
 
         var result = _automation!.GetElementTree(desktop, depth: 3, maxElements: 0);
         Assert.That(result, Is.Not.Null);
@@ -387,11 +388,7 @@ public class AutomationHelperElementTreeTests {
 
     [Test]
     public void TestGetElementTreeCachesElements() {
-        var desktop = GetDesktop();
-        if (desktop == null) {
-            Assert.Ignore("Cannot get desktop element in this environment");
-            return;
-        }
+        var desktop = GetRoot();
 
         var cachedIds = new List<string>();
         int counter = 0;
@@ -402,7 +399,7 @@ public class AutomationHelperElementTreeTests {
         });
 
         // Every element in result should have an elementId
-        Assert.That(result.Count, Is.GreaterThanOrEqualTo(0));
+        Assert.That(result.Count, Is.GreaterThan(0));
         Assert.That(cachedIds.Count, Is.EqualTo(result.Count));
 
         foreach (var node in result) {
@@ -413,33 +410,22 @@ public class AutomationHelperElementTreeTests {
 
     [Test]
     public void TestGetElementTreeRespectsMaxElements() {
-        var desktop = GetDesktop();
-        if (desktop == null) {
-            Assert.Ignore("Cannot get desktop element in this environment");
-            return;
-        }
+        var desktop = GetRoot();
 
-        // Desktop typically has many children; cap at 3
+        // The fixture has more than three descendants; cap at 3.
         var result = _automation!.GetElementTree(desktop, depth: 2, maxElements: 3);
 
         // Count total elements in tree (recursive)
         int total = CountElements(result);
-        Assert.That(total, Is.LessThanOrEqualTo(3));
+        Assert.That(total, Is.EqualTo(3));
     }
 
     [Test]
     public void TestGetElementTreeNodeStructure() {
-        var desktop = GetDesktop();
-        if (desktop == null) {
-            Assert.Ignore("Cannot get desktop element in this environment");
-            return;
-        }
+        var desktop = GetRoot();
 
         var result = _automation!.GetElementTree(desktop, depth: 1, maxElements: 1);
-        if (result.Count == 0) {
-            Assert.Ignore("No children found on desktop");
-            return;
-        }
+        Assert.That(result, Has.Count.EqualTo(1));
 
         var node = result[0];
         // Verify expected keys exist
@@ -463,15 +449,5 @@ public class AutomationHelperElementTreeTests {
         return count;
     }
 
-    private AutomationElement? GetDesktop() {
-        try {
-            // Use reflection to access the internal _automation field for desktop
-            var field = typeof(AutomationHelper).GetField("_automation", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var uia = field?.GetValue(_automation) as FlaUI.UIA2.UIA2Automation;
-            return uia?.GetDesktop();
-        }
-        catch {
-            return null;
-        }
-    }
+    private AutomationElement GetRoot() => _root ?? throw new InvalidOperationException("The isolated fixture has not started.");
 }
